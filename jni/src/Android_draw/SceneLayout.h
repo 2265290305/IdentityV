@@ -100,6 +100,13 @@ static inline bool same_bone(const BoneLayout &a, const BoneLayout &b)
 static inline bool bone_is_default() { return same_bone(bone_layout(), BONE_DEFAULT); }
 static inline void set_bone(const BoneLayout &b) { int w = 1 - g_bone_active.load(); g_bone[w] = b; g_bone_active = w; }
 
+// ---- 模型可见字节(2026-11-24)：老版 = 场景对象 +0x73(NeoX model.visible，1 可见 / 0 被游戏隐藏) ----
+// 国际服新结构里这个对象自身字段也挪了，写死 +0x73 读到别的字节 → 鹿头被画白框。反推见 draw_Gui.cpp infer_visible
+static const int VIS_DEFAULT = 0x73;
+static std::atomic<int> g_vis_off{VIS_DEFAULT};
+static inline int vis_off() { return g_vis_off.load(std::memory_order_relaxed); }
+static inline void set_vis(int o) { g_vis_off.store(o); }
+
 // 日志用："+0xf8→+0x0→… 末端+0x8"
 static inline void format(const Chain &c, char *out, size_t cap)
 {

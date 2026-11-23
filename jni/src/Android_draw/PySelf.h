@@ -167,7 +167,8 @@ struct Snapshot {
 // ---- 结构反推用的真值(2026-11-15，见 SceneLayout.h / draw_Gui.cpp layout_infer) ----
 // 读线程要一次：置 g_truth_want，本线程下一轮收本体时顺手读 unit.position / unit.model_path，收完发布、seq+1。
 // 只在要的那一轮读，平时零开销。约瑟夫镜像(out_photo_uid 有值)不收：它的位置是镜像算出来的
-struct BodyTruth { uint64_t body; float pos[3]; bool pos_ok; char path[128]; };
+// neg = 同一单位上挂着但不显示的模型(_fragrance_image 残影、another_model 另一形态)的场景对象，可见字节反推的负样本(2026-11-24)
+struct BodyTruth { uint64_t body; float pos[3]; bool pos_ok; char path[128]; uint64_t neg[2]; int nneg; };
 static const int MAX_TRUTH = 16;
 static std::atomic<bool>     g_truth_want{false};
 static std::atomic<uint32_t> g_truth_seq{0};
@@ -176,7 +177,7 @@ static BodyTruth g_truth[MAX_TRUTH];
 static int       g_truth_n = 0;
 static BodyTruth g_truth_work[MAX_TRUTH];
 static int       g_truth_work_n = 0;
-static int64_t   g_tr_i_pos = -1, g_tr_i_path = -1;
+static int64_t   g_tr_i_pos = -1, g_tr_i_path = -1, g_tr_i_frag = -1;
 
 // 双缓冲发布：写线程填非活跃缓冲，填完再翻转，绘制线程永远读到完整的一份
 static Snapshot g_buf[2];
@@ -435,12 +436,22 @@ static inline bool read_armor(uint64_t d, const Dict &dk, int64_t &idx)
 }
 
 // 结构反推的真值：unit.position(防竞态：读指针 -> 读对象 -> 再读指针) + unit.model_path
-static void truth_add(uint64_t d, const Dict &dk, uint64_t body)
+// + 负样本：_fragrance_image / another_model 的场景对象。只收跟 unit.model 同类型的包装对象(None 也是合法指针，+0x20 是垃圾)
+static void truth_add(uint64_t d, const Dict &dk, uint64_t body, uint64_t model_obj, uint64_t another_obj)
 {
     if (g_truth_work_n >= MAX_TRUTH) return;
     BodyTruth t;
     memset(&t, 0, sizeof(t));
     t.body = body;
+    const uint64_t mtype = is_obj(model_obj) ? getPtr64(model_obj + 8) : 0;
+    auto add_neg = [&](uint64_t w) {
+        if (!mtype || !is_obj(w) || getPtr64(w + 8) != mtype) return;
+        uint64_t sp = get_scene_obj(w);
+        if (sp && sp != body && t.nneg < 2) t.neg[t.nneg++] = sp;
+    };
+    g_tr_i_frag = resolve_index(d, dk, g_tr_i_frag, "_fragrance_image");
+    if (g_tr_i_frag >= 0) add_neg(getPtr64(value_slot(dk, g_tr_i_frag)));
+    add_neg(another_obj);
     g_tr_i_pos = resolve_index(d, dk, g_tr_i_pos, "position");
     if (g_tr_i_pos >= 0) {
         uint64_t slot = value_slot(dk, g_tr_i_pos);
@@ -479,6 +490,42 @@ static int get_truth(BodyTruth *out, int cap, int timeout_ms)
     return 0;
 }
 
+// ---- 【临时诊断】本体集合缺人(2026-11-24) ----
+// 用户报监管偶尔整个消失一帧(方框+骨骼同时)。现有两套诊断都看不见这种：[框诊断] 只记"骨骼画了框没画"，
+// [监管消失] 遍历的就是本体集合本身。怀疑：collect_units 里某个单位这一轮读失败就 continue，快照照样发布，
+// 他这一轮不在本体集合 → 骨骼不画、方框按"不在本体集合"过滤。
+// 这里每轮记下每个单位(按 Python 实例地址)走到哪一步，跟上一轮比：上一轮在集合里、这一轮因为读失败不在的，
+// 记一个"缺人片段"，回来时打持续轮数/毫秒。单位真被移除(列表读成功、里面没它了)不算。只记录、不改行为。
+enum { BS_OK = 0, BS_LIST, BS_SLOT, BS_DICT, BS_READDICT, BS_NOMODEL, BS_NOSCENE, BS_MOVED, BS_SKIP, BS_KINDS };
+static const char *const BS_STAGE[BS_KINDS] = {"", "类型列表读不到", "列表项读不到", "实例字典读不到", "字典头读不到",
+                                              "找不到 model 键", "model 读不出场景对象", "重读后字典仍在搬家", ""};
+static int g_bs_moved = 0;                        // 本局"读的时候字典搬家、整段重读"的次数
+// 本体跳变：同一单位的本体 A→B 又在几轮内回到 A(读到了错的值；正常换形态不会 80ms 内来回)
+struct BsJump { uint64_t inst, a, b; int type, rounds; bool b_stale; int64_t t0; };
+static BsJump g_bs_jump[16];
+static int    g_bs_jump_n = 0;
+static int    g_bs_jumps = 0;                     // 本局跳变次数
+struct BsUnit { uint64_t inst, body; int type, stage; };
+static const int BS_MAX = 64;
+static BsUnit g_bs_cur[BS_MAX], g_bs_prev[BS_MAX];
+static int    g_bs_cur_n = 0, g_bs_prev_n = 0;
+static int    g_bs_list_fail[UNIT_TYPE_COUNT], g_bs_slot_fail[UNIT_TYPE_COUNT];
+struct BsEp { uint64_t inst, body; int type, stage, rounds; int64_t t0; };
+static BsEp   g_bs_ep[16];
+static int    g_bs_ep_n = 0;
+static int    g_bs_cnt[BS_KINDS];                 // 本局各原因的片段数(换局汇总)
+static int    g_bs_whole_fail = 0;                // 本局 units_by_type 整个读不到、照样发布了 0 个本体的轮数
+static int    g_bs_log_left = 300;                // 本进程这类日志的额度
+static inline void bs_note(uint64_t inst, uint64_t body, int type, int stage)
+{
+    if (g_bs_cur_n < BS_MAX) g_bs_cur[g_bs_cur_n++] = {inst, body, type, stage};
+}
+static inline int bs_type_idx(int type)
+{
+    for (int i = 0; i < UNIT_TYPE_COUNT; i++) if (UNIT_TYPES[i] == type) return i;
+    return 0;
+}
+
 // 扫一类单位：
 //   another_model -> 废弃模型黑名单
 //   model         -> 本体集合(幻灯师分身 is_civilian_puppet==True 不收)
@@ -488,15 +535,15 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
 {
     uint64_t lst = get_type_list(ubt, type);
     int64_t n = 0; uint64_t items = 0;
-    if (!read_list(lst, n, items) || n == 0) return;
+    const int ti = bs_type_idx(type);
+    if (!read_list(lst, n, items)) { if (lst) g_bs_list_fail[ti] = 1; return; }   // lst==0：键不在(或键表读不到，见 try_refresh 的 ok_ubt)
+    if (n == 0) return;
 
     for (int64_t i = 0; i < n; i++) {
         uint64_t inst = getPtr64(items + i * 8);
+        if (!is_obj(inst)) { g_bs_slot_fail[ti]++; continue; }
         uint64_t d = get_inst_dict(inst);
-        if (!d) continue;
-        Dict dk;
-        if (!read_dict(d, dk)) continue;
-        const bool is_mirror = is_photo_ghost(d, dk);   // 约瑟夫镜世界：该单位是不是镜像(out_photo_uid 有值)
+        if (!d) { bs_note(inst, 0, type, BS_DICT); continue; }
 
         // 按实例的类取序号缓存(见 g_class_cache)。类型指针读不到、或表满了就用共用缓存
         // 别叫 type：会遮住参数 type(单位类型键)，导致下面 type == 1 永远不成立、hunter_body 永远拿不到
@@ -518,21 +565,41 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
         int64_t &i_model = slot ? slot->i_model : g_i_unit_model;
         int64_t &i_cpuppet = slot ? slot->i_cpuppet : g_i_cpuppet;
 
-        // 实测所有玩家类都有 another_model(没有第二形态时值是 None)，查不到就跳过(不是错误)
-        i_another = resolve_index(d, dk, i_another, "another_model");
-        if (i_another >= 0) {
-            uint64_t sp = get_scene_obj(getPtr64(value_slot(dk, i_another)));
+        // 读 another_model / model。读完核对字典的条目表指针(dict+0x20 = ma_keys)没变：变了 = 中途搬家(加/删属性后
+        // 扩容压紧)，刚才可能读的是已释放的旧条目，整段重读一次(2026-11-24，"只有监管闪一帧"的对症修复，见 resolve_index)
+        Dict dk;
+        uint64_t another_obj = 0, model_obj = 0, body = 0;
+        int fail = BS_OK;
+        for (int att = 0; att < 2; att++) {
+            another_obj = model_obj = body = 0;
+            const uint64_t keys0 = getPtr64(d + 0x20);
+            if (!PyCore::read_keys(keys0, dk)) { fail = BS_READDICT; continue; }
+            // 实测所有玩家类都有 another_model(没有第二形态时值是 None)，查不到就跳过(不是错误)
+            i_another = resolve_index(d, dk, i_another, "another_model");
+            if (i_another >= 0) another_obj = getPtr64(value_slot(dk, i_another));
+            i_model = resolve_index(d, dk, i_model, "model");
+            if (i_model >= 0) { model_obj = getPtr64(value_slot(dk, i_model)); body = get_scene_obj(model_obj); }
+            fail = i_model < 0 ? BS_NOMODEL : (!body ? BS_NOSCENE : BS_OK);
+            if (getPtr64(d + 0x20) == keys0) break;              // 没搬家，这次读到的是一致的
+            fail = BS_MOVED;
+            g_bs_moved++;
+            if (g_bs_moved <= 20 && g_bs_log_left > 0) {
+                g_bs_log_left--;
+                printf("[本体集合] 重读 inst=0x%llx 键%d 读的时候字典搬家了(第 %d 次尝试，本局第 %d 次)\n",
+                       (unsigned long long)inst, type, att + 1, g_bs_moved);
+                fflush(stdout);
+            }
+        }
+        if (fail != BS_OK) { bs_note(inst, 0, type, fail); continue; }
+        {
+            uint64_t sp = get_scene_obj(another_obj);
             if (sp) add_unique(res.stale, res.stale_count, MAX_STALE, sp);
         }
-
-        i_model = resolve_index(d, dk, i_model, "model");
-        if (i_model < 0) continue;
-        uint64_t body = get_scene_obj(getPtr64(value_slot(dk, i_model)));
-        if (!body) continue;
+        const bool is_mirror = is_photo_ghost(d, dk);   // 约瑟夫镜世界：该单位是不是镜像(out_photo_uid 有值)
 
         // 幻灯师分身：is_civilian_puppet 是 True 单例。属性不存在(监管类)或读不到都按"不是分身"
         i_cpuppet = resolve_index(d, dk, i_cpuppet, "is_civilian_puppet");
-        if (i_cpuppet >= 0 && getPtr64(value_slot(dk, i_cpuppet)) == PyRoot::g_true) continue;
+        if (i_cpuppet >= 0 && getPtr64(value_slot(dk, i_cpuppet)) == PyRoot::g_true) { bs_note(inst, body, type, BS_SKIP); continue; }
 
         // 这个(真实)单位当前在不在镜世界：它的 uid 在 PhotoUnit._players 里。投影不需要(白框无后缀)
         bool unit_in_photo = false;
@@ -544,8 +611,9 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
         }
         // 约瑟夫镜世界门控：没拍照(photo 未激活)时镜像投影(out_photo_uid>0)整体不收 →
         // 不在本体集合里 → 绘制侧方框/名字/距离/骨骼自然全不画。拍照后才收，按 body_mirror 画成白色。
-        if (!(is_mirror && !g_photo_active.load())) add_body(res, body, is_mirror, unit_in_photo, type != 2);
-        if (!is_mirror && g_truth_want.load(std::memory_order_relaxed)) truth_add(d, dk, body);
+        if (!(is_mirror && !g_photo_active.load())) { add_body(res, body, is_mirror, unit_in_photo, type != 2); bs_note(inst, body, type, BS_OK); }
+        else bs_note(inst, body, type, BS_SKIP);
+        if (!is_mirror && g_truth_want.load(std::memory_order_relaxed)) truth_add(d, dk, body, model_obj, another_obj);
         // 监管本体(预知监管)只认真身约瑟夫，镜像监管(若有)不当本体
         if (type == 1 && !is_mirror && !(slot ? slot->is_puppet : class_name_has_puppet(cls))) {
             if (res.hunter_body == 0) res.hunter_body = body;
@@ -1261,6 +1329,125 @@ static bool self_in_players(int64_t uid)
     return false;
 }
 
+// 【临时诊断】本体集合缺人：见 bs_note 那段。每轮收完本体后调；ok_ubt = 这一轮 units_by_type 读到了
+static void bs_compare(const Snapshot &res, uint64_t um, bool ok_ubt, int64_t now)
+{
+    static uint64_t bs_um = 0;
+    static uint64_t prev_anchor = 0;
+    static int prev_camp = 0;
+#define BS_LOG(...) do { if (g_bs_log_left > 0) { \
+        if (--g_bs_log_left == 0) printf("[本体集合] 日志额度用完，之后只在换局时打汇总\n"); \
+        else printf(__VA_ARGS__); fflush(stdout); } } while (0)
+    if (um != bs_um) {                                   // 换局：打上一局汇总，清状态
+        int tot = 0;
+        for (int k = 0; k < BS_KINDS; k++) tot += g_bs_cnt[k];
+        if (bs_um && (tot || g_bs_whole_fail || g_bs_moved || g_bs_jumps)) {
+            printf("[本体集合] 上一局汇总 缺人片段 %d 个(", tot);
+            for (int k = 1; k < BS_KINDS; k++) if (g_bs_cnt[k]) printf(" %s=%d", BS_STAGE[k], g_bs_cnt[k]);
+            printf(" ) 本体跳变 %d 次 读时字典搬家重读 %d 次 units_by_type 整轮读不到 %d 轮\n", g_bs_jumps, g_bs_moved, g_bs_whole_fail);
+            fflush(stdout);
+        }
+        memset(g_bs_cnt, 0, sizeof(g_bs_cnt));
+        g_bs_whole_fail = 0;
+        g_bs_moved = 0;
+        g_bs_jumps = 0;
+        g_bs_jump_n = 0;
+        g_bs_ep_n = 0;
+        g_bs_prev_n = 0;
+        prev_anchor = 0;
+        bs_um = um;
+    }
+    if (!ok_ubt) {
+        // 这一轮一个本体都没收、快照照样发布(本体 0 个 → 绘制侧本体过滤整体失效，骨骼全不画)。上一轮状态留着比下一轮
+        if (g_bs_prev_n > 0) {
+            if (g_bs_whole_fail++ == 0 || g_bs_whole_fail % 50 == 0)
+                BS_LOG("[本体集合] units_by_type 整轮读不到(第 %d 次)，本轮发布了 0 个本体\n", g_bs_whole_fail);
+        }
+        return;
+    }
+    auto find_cur = [&](uint64_t inst) -> const BsUnit * {
+        for (int i = 0; i < g_bs_cur_n; i++) if (g_bs_cur[i].inst == inst) return &g_bs_cur[i];
+        return nullptr;
+    };
+    auto is_hunter = [&](uint64_t body) {
+        for (int i = 0; i < res.butcher_count; i++) if (res.butchers[i] == body) return true;
+        return false;
+    };
+    // 1) 进行中的片段：回来了就打结束行；单位真没了就作废
+    for (int e = 0; e < g_bs_ep_n;) {
+        BsEp &ep = g_bs_ep[e];
+        const BsUnit *c = find_cur(ep.inst);
+        const int ti = bs_type_idx(ep.type);
+        bool done = false;
+        if (c && c->stage == BS_OK) {
+            BS_LOG("[本体集合] 回来 本体0x%llx 键%d 缺了 %d 轮 %lld ms 开始原因=%s%s\n", (unsigned long long)ep.body, ep.type,
+                ep.rounds, (long long)(now - ep.t0), BS_STAGE[ep.stage], c->body != ep.body ? " (回来时换了模型)" : "");
+            done = true;
+        } else if (!c && !g_bs_list_fail[ti] && !g_bs_slot_fail[ti]) {
+            BS_LOG("[本体集合] 作废 本体0x%llx 键%d 缺了 %d 轮后单位已不在列表里(死亡/移除)\n", (unsigned long long)ep.body, ep.type, ep.rounds);
+            done = true;
+        } else ep.rounds++;
+        if (done) { g_bs_ep[e] = g_bs_ep[--g_bs_ep_n]; continue; }
+        e++;
+    }
+    // 2) 新片段：上一轮在集合里，这一轮因为读失败不在
+    for (int p = 0; p < g_bs_prev_n; p++) {
+        const BsUnit &pu = g_bs_prev[p];
+        if (pu.stage != BS_OK) continue;
+        const BsUnit *c = find_cur(pu.inst);
+        if (c && (c->stage == BS_OK || c->stage == BS_SKIP)) continue;     // 照常 / 换模型 / 正常跳过
+        const int ti = bs_type_idx(pu.type);
+        int stage = c ? c->stage : (g_bs_list_fail[ti] ? BS_LIST : (g_bs_slot_fail[ti] ? BS_SLOT : -1));
+        if (stage < 0) continue;                                            // 列表读到了、里面没它：真被移除
+        bool dup = false;
+        for (int e = 0; e < g_bs_ep_n; e++) if (g_bs_ep[e].inst == pu.inst) { dup = true; break; }
+        if (dup) continue;
+        g_bs_cnt[stage]++;
+        if (g_bs_ep_n < 16) g_bs_ep[g_bs_ep_n++] = {pu.inst, pu.body, pu.type, stage, 1, now};
+        const bool hunter = pu.type == 1;
+        BS_LOG("[本体集合] 缺 本体0x%llx 键%d%s inst=0x%llx 原因=%s 本轮本体 %d 个\n", (unsigned long long)pu.body, pu.type,
+            hunter ? "(监管)" : "", (unsigned long long)pu.inst, BS_STAGE[stage], res.body_count);
+    }
+    // 2b) 本体跳变：A→B 后几轮内又回到 A = 中间那几轮读到了错的本体(B 不在本体集合里该在的位置 → 闪一下)。
+    //     正常换形态(B 是另一形态，见 b_stale)不会 80ms 内来回；超过 5 轮没回来就当真换了模型，不记
+    auto stale_has = [&](uint64_t b) {
+        for (int i = 0; i < res.stale_count; i++) if (res.stale[i] == b) return true;
+        return false;
+    };
+    for (int j = 0; j < g_bs_jump_n;) {
+        BsJump &jp = g_bs_jump[j];
+        const BsUnit *c = find_cur(jp.inst);
+        bool done = false;
+        if (c && c->stage == BS_OK && c->body == jp.a) {
+            g_bs_jumps++;
+            BS_LOG("[本体集合] 跳变 inst=0x%llx 键%d%s 本体 0x%llx -> 0x%llx -> 回到原来 持续 %d 轮 %lld ms B是另一形态=%d\n",
+                   (unsigned long long)jp.inst, jp.type, jp.type == 1 ? "(监管)" : "", (unsigned long long)jp.a,
+                   (unsigned long long)jp.b, jp.rounds, (long long)(now - jp.t0), (int)jp.b_stale);
+            done = true;
+        } else if (++jp.rounds > 5 || (c && c->stage == BS_OK && c->body != jp.b)) done = true;
+        if (done) { g_bs_jump[j] = g_bs_jump[--g_bs_jump_n]; continue; }
+        j++;
+    }
+    for (int p = 0; p < g_bs_prev_n; p++) {
+        const BsUnit &pu = g_bs_prev[p];
+        if (pu.stage != BS_OK) continue;
+        const BsUnit *c = find_cur(pu.inst);
+        if (!c || c->stage != BS_OK || c->body == pu.body) continue;
+        bool dup = false;
+        for (int j = 0; j < g_bs_jump_n; j++) if (g_bs_jump[j].inst == pu.inst) { dup = true; break; }
+        if (!dup && g_bs_jump_n < 16) g_bs_jump[g_bs_jump_n++] = {pu.inst, pu.body, c->body, pu.type, 1, stale_has(c->body), now};
+    }
+    // 3) 锚点(自身)变了：换局第一次不记。新锚点是监管本体 = 把监管认成了自己(他会被当自身整个不画)
+    if (prev_anchor && res.anchor != prev_anchor)
+        BS_LOG("[本体集合] 锚点 0x%llx -> 0x%llx 阵营 %d -> %d%s\n", (unsigned long long)prev_anchor, (unsigned long long)res.anchor,
+            prev_camp, res.camp, is_hunter(res.anchor) && prev_camp == 2 ? " ← 新锚点是监管本体" : "");
+    prev_anchor = res.anchor;
+    prev_camp = res.camp;
+    memcpy(g_bs_prev, g_bs_cur, g_bs_cur_n * sizeof(BsUnit));
+    g_bs_prev_n = g_bs_cur_n;
+#undef BS_LOG
+}
+
 static bool try_refresh()
 {
     if (g_module_dict == 0 && !resolve_module()) { g_in_lobby = false; return false; }
@@ -1397,8 +1584,14 @@ static bool try_refresh()
     // ---- 二、废弃模型黑名单 + 本体集合 + 监管本体 ----
     const bool truth_round = g_truth_want.load();
     if (truth_round) g_truth_work_n = 0;
+    g_bs_cur_n = 0;                                     // 【临时诊断】本体集合缺人，见 bs_note
+    memset(g_bs_list_fail, 0, sizeof(g_bs_list_fail));
+    memset(g_bs_slot_fail, 0, sizeof(g_bs_slot_fail));
+    Dict ubt_k;
+    const bool ok_ubt = is_obj(ubt) && read_dict(ubt, ubt_k);
     if (is_obj(ubt))
         for (int i = 0; i < UNIT_TYPE_COUNT; i++) collect_units(ubt, UNIT_TYPES[i], res);
+    if (!g_in_lobby) bs_compare(res, um, ok_ubt, now_ms());
     if (truth_round && g_truth_work_n > 0) {           // 收到了才发布；一个没收到就留着 want，下一轮再试
         std::lock_guard<std::mutex> lk(g_truth_mu);
         memcpy(g_truth, g_truth_work, g_truth_work_n * sizeof(BodyTruth));

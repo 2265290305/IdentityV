@@ -714,13 +714,12 @@ inline bool should_filter(const std::string& name) {
 //                PhantomGhostUnit.tick 每帧直接写 model.visible(这条不更新 unit.total_visibility，所以不用那个 Python 副本)。
 //   不受距离影响：本体全是 CivilianUnit / ButcherUnit 子类，它们的 lod_callback 只换精度、不动 visible
 //                (远处密码机不可见是 GeneratorUnit/BaseUnit 的 LOD，跟这里无关)。
-// 只决定方框颜色，不挡任何对象，没有开关。+0x73 跟坐标 +0xa0 一样是模型自身字段，换包挪了改这里。
+// 只决定方框颜色，不挡任何对象，没有开关。可见字节老版 +0x73，换包挪了由结构反推(infer_visible)找新位置。
 // 旧判据 "+0x70 != 0x1000000 || +0x1a0 != 450"(对所有对象生效、还混进了"不是角色类型")已删(2026-11-19 对照日志上机核对过：唯一不一致是女巫刚出现时 +0x1a0 还没初始化)
-static const uintptr_t MODEL_VISIBLE_OFF = 0x73;
 static inline bool model_hidden(uintptr_t obj)
 {
     uint8_t v = 1;
-    return vm_readv(obj + MODEL_VISIBLE_OFF, &v, 1) && v == 0;
+    return vm_readv(obj + SceneLayout::vis_off(), &v, 1) && v == 0;
 }
 bool IsGhostEntity(const DataStruct& obj) {
     return PySelf::is_body(obj.obj) && model_hidden(obj.obj);
@@ -1286,6 +1285,64 @@ static void infer_bones(const PySelf::BodyTruth *tr, int nt, int npos)
     printf("[结构反推] 骨骼 用时 %lld ms\n", (long long)(mono_ms() - t0));
 }
 
+// ---------- 模型可见字节(2026-11-24) ----------
+// 国际服鹿头被画白框：白框 = 本体 且 可见字节 == 0，老版写死 +0x73；新结构里对象自身字段挪了，读到的是别的字节。
+// 真值成对：unit.model 是正在显示的模型(正样本，应为 1)；同一单位上的 _fragrance_image(每个求生者一份的残影)、
+// another_model(另一形态)挂着但不显示(负样本，应为 0)。在 0~0x200 里找"正样本都是 1、负样本都是 0"的字节。
+// 各允许错 1/4：女巫本体对求生者本来就隐藏、调香师用香时残影会短暂显示。
+// 现用偏移出错数不比最好的多就不换(国服应当保持 +0x73，日志能看出算法在国服上搜出的是不是它)；
+// 出错数并列的多个取"只出现 0/1"的、再取离现用最近的，全部候选打日志。
+static void infer_visible(const PySelf::BodyTruth *tr, int nt)
+{
+    const int W = 0x200;
+    std::vector<std::vector<uint8_t>> P, N;
+    uint8_t b[W + 64];                                   // 尾部余量：驱动"读内存超写"
+    for (int i = 0; i < nt; i++) {
+        if (vm_readv(tr[i].body, b, W)) P.emplace_back(b, b + W);
+        for (int k = 0; k < tr[i].nneg; k++)
+            if (vm_readv(tr[i].neg[k], b, W)) N.emplace_back(b, b + W);
+    }
+    const int cur = SceneLayout::vis_off();
+    const int np = (int)P.size(), nn = (int)N.size();
+    printf("[结构反推] 可见位：正样本(unit.model) %d 个，负样本(_fragrance_image/another_model) %d 个\n", np, nn);
+    if (np < 2 || nn < 2) { printf("[结构反推] 可见位 样本不够，保持 +0x%x\n", cur); return; }
+    const int tp = np / 4, tn = nn / 4;
+    struct VC { int off, pm, nm; bool bin; };
+    std::vector<VC> vc;
+    VC vcur = {cur, 0, 0, true};
+    for (int o = 0; o < W; o++) {
+        VC c = {o, 0, 0, true};
+        for (const auto &p : P) { if (p[o] != 1) c.pm++; if (p[o] > 1) c.bin = false; }
+        for (const auto &n : N) { if (n[o] != 0) c.nm++; if (n[o] > 1) c.bin = false; }
+        if (o == cur) vcur = c;
+        if (c.pm <= tp && c.nm <= tn) vc.push_back(c);
+    }
+    std::sort(vc.begin(), vc.end(), [cur](const VC &a, const VC &x) {
+        if (a.pm + a.nm != x.pm + x.nm) return a.pm + a.nm < x.pm + x.nm;
+        if (a.bin != x.bin) return a.bin;
+        return abs(a.off - cur) < abs(x.off - cur);
+    });
+    for (size_t i = 0; i < vc.size() && i < 8; i++)
+        printf("[结构反推] 可见位候选#%d +0x%x 正样本不是1的 %d/%d 负样本不是0的 %d/%d 只有0/1=%d%s\n", (int)i, vc[i].off,
+               vc[i].pm, np, vc[i].nm, nn, (int)vc[i].bin, vc[i].off == SceneLayout::VIS_DEFAULT ? " ← 老偏移" : "");
+    if (vc.size() > 8) printf("[结构反推] 可见位 另有 %d 个候选没列\n", (int)vc.size() - 8);
+    char hx[3 * 9 + 1];
+    auto dump = [&](const std::vector<uint8_t> &s) {     // 现用偏移附近 8 字节，看挪没挪
+        int k = 0;
+        for (int o = cur - 3; o <= cur + 4; o++) k += snprintf(hx + k, sizeof(hx) - k, "%02x ", o >= 0 && o < W ? s[o] : 0);
+        return hx;
+    };
+    printf("[结构反推] 可见位 现用+0x%x：正样本不是1的 %d/%d，负样本不是0的 %d/%d；附近字节 正#0[%s]", cur, vcur.pm, np, vcur.nm, nn, dump(P[0]));
+    printf(" 负#0[%s]\n", dump(N[0]));
+    if (vcur.pm <= tp && vcur.nm <= tn && (vc.empty() || vcur.pm + vcur.nm <= vc[0].pm + vc[0].nm))
+        printf("[结构反推] 可见位 保持现用 +0x%x\n", cur);
+    else if (!vc.empty()) {
+        SceneLayout::set_vis(vc[0].off);
+        printf("[结构反推] 可见位 采用 +0x%x(并列 %d 个)，原 +0x%x\n", vc[0].off,
+               (int)std::count_if(vc.begin(), vc.end(), [&](const VC &c) { return c.pm + c.nm == vc[0].pm + vc[0].nm && c.bin == vc[0].bin; }), cur);
+    } else printf("[结构反推] 可见位 没有可用候选，保持 +0x%x\n", cur);
+}
+
 struct Cand { Chain c; int hits; bool whole; };
 static void add_cand(std::vector<Cand> &v, const Chain &c)
 {
@@ -1413,6 +1470,7 @@ static void run()
     if (nt2 > 0) nt = nt2;
     npos = 0;
     for (int i = 0; i < nt; i++) if (tr[i].pos_ok) npos++;
+    infer_visible(tr, nt);
     infer_bones(tr, nt, npos);
     printf("[结构反推] 完成，共 %lld ms\n", (long long)(mono_ms() - t0));
     fflush(stdout);
@@ -1847,17 +1905,9 @@ void read_thread(long int PD1,long int PD2,long int PD3)
         if (truth_ready && truth_hits == 0 && try_switch_array()) continue;
         snap_sorted = snap;
         std::sort(snap_sorted.begin(), snap_sorted.end());
-        if (entity_count == 0) {
-            wait_array_change(snap_sorted);
-            continue;
-        }
-        if (!first_frame_logged){
-            first_frame_logged = true;
-            printf("[首帧调试] 矩阵16值已打印 实体列表已打印\n");
-        }
-        // 本轮结果一次性发布。prophet_local 为空(这轮没扫到监管)时保留上一轮的文本，
-        // 跟原来"prophet_text 从不清零"的行为一致
-        mirror_preview_obj  = mirror_preview_local;
+        // 预知在 entity_count == 0 的提前返回之前发布(2026-11-24)：准备阶段的预知走 Python 房间 pid，不靠场景。
+        // 国际服开进程后第一个准备阶段，结构反推还没跑(要进局才有真值)、老类名链读不出任何对象 → entity_count 恒 0，
+        // 原来排在后面就一直发不出去。prophet_local 为空(这轮没扫到监管)时保留上一轮的文本，跟原来"prophet_text 从不清零"一致
         if (show_draw_prophet && room_pid_ok) {
             int unknown_pids[2], n_unknown = 0;
             for (int k = 0; k < room_hunters && k < 2; k++) {
@@ -1881,6 +1931,16 @@ void read_thread(long int PD1,long int PD2,long int PD3)
             }
         }
         if (prophet_local[0]) memcpy(prophet_text, prophet_local, sizeof(prophet_text));
+        if (entity_count == 0) {
+            wait_array_change(snap_sorted);
+            continue;
+        }
+        if (!first_frame_logged){
+            first_frame_logged = true;
+            printf("[首帧调试] 矩阵16值已打印 实体列表已打印\n");
+        }
+        // 本轮结果一次性发布
+        mirror_preview_obj  = mirror_preview_local;
         AutoPallet::publish_boards(boards_local, boards_n);
         data_count = entity_count;
         g_scan_gen++;          // 【临时诊断】发布了一轮
@@ -2480,7 +2540,7 @@ void Draw_Main(ImDrawList *Draw){
     }
     if (!mirror && mirror_preview_obj != 0) {
         uint8_t visible = 0;
-        vm_readv(mirror_preview_obj + 0x73, &visible, 1);
+        vm_readv(mirror_preview_obj + SceneLayout::vis_off(), &visible, 1);
         uintptr_t cp = SceneLayout::coor(mirror_preview_obj);
         if (visible == 1 && cp != 0) {
             float px0 = getFloat(cp + 0xa0), pz0 = getFloat(cp + 0xa4), py0 = getFloat(cp + 0xa8);

@@ -179,7 +179,11 @@ inline int64_t resolve_index(uint64_t d, const Dict &dk, int64_t cached, const c
         if (want && kp == want) return cached;                      // 驻留键指针：校验只要 1 次读
         if (str_equals(kp, name)) { remember_interned(name, kp); return cached; }
     }
-    return find_key(d, name, -1);
+    // 在调用方同一份 dk 里重找(2026-11-24)。原来是 find_key(d, …)：自己重读一次字典，字典恰好在两次读之间
+    // 搬了家(加/删属性后扩容压紧，序号会变)，拿到的是新布局的序号，调用方却用它去旧 dk 里取值 = 读已释放的旧条目。
+    // 监管字典属性多、搬家勤，"监管闪一帧"疑似就是它。d 留着不用，保持签名不变
+    (void)d;
+    return find_key_in(dk, name, -1);
 }
 
 // managed-dict 实例：dict 指针在对象前 0x18。多校验一次 ob_type 是 dict，避免把别的东西当实例
