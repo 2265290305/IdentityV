@@ -63,6 +63,7 @@
 #include <unordered_map>
 #include <string>
 #include "PySelf.h"
+#include "GameCtx.h"
 #include "PyPanel.h"
 #include "TouchHelperA.h"
 
@@ -423,9 +424,13 @@ static void thread_main()
             }
         }
 
+        // 场合：经典局或捉迷藏局(两边都能放板，见 SKILL #47) + 能操作的求生者(捉迷藏里变成道具时不能交互，不跑)
         uint64_t self = 0;
-        if (!PySelf::anchor(self) || PySelf::camp() != 2) {
-            snprintf(g_status, sizeof(g_status), "%s", T("自身不是求生者/未就绪", "self not survivor / not ready"));
+        const GameCtx::Ctx gc = GameCtx::get();
+        const bool ctx_ok = (gc.classic() || gc.battle(PyCore::MODE_HIDESEEK)) && gc.survivor();
+        if (!ctx_ok || !PySelf::anchor(self)) {
+            snprintf(g_status, sizeof(g_status), "%s", !ctx_ok ? T("不是求生者/不在经典或捉迷藏局内", "not survivor / not in classic or hide&seek match")
+                                                               : T("自身未就绪", "self not ready"));
             g_rect_active.store(w);
             publish_speeds(nullptr, 0);
             usleep(20000);

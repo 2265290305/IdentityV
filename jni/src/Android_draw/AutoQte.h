@@ -24,7 +24,7 @@
 // 不做仲裁(用户 2026-11-14 定)：校准发生在修机/治疗/救人，跟盖板的场景不重叠；
 // Touch::InjectTap 内部有互斥锁，同时调用也不会把两段手势交错。
 //
-// 日志 [校准]：每轮「出题 / 点击 / 结果」三行，用来离线调提前量(探针不可用，靠 pull hack_stdout.log)
+// 日志 [校准]：每轮「出题 / 点击 / 结果」三行，用来离线调提前量(探针不可用，靠 pull idv_logs/latest.log)
 // ============================================================================
 
 #include <cstdint>
@@ -38,6 +38,7 @@
 #include <sched.h>
 #include "PyCore.h"
 #include "TouchHelperA.h"
+#include "GameCtx.h"
 
 namespace AutoQte {
 
@@ -214,6 +215,15 @@ static void thread_main()
             prev_inc = true;
             usleep(50000);
             continue;
+        }
+        {   // 场合：经典局 + 能操作的求生者(原来不判阵营，监管局也 4ms 轮询)
+            const GameCtx::Ctx gc = GameCtx::get();
+            if (!(gc.classic() && gc.survivor())) {
+                snprintf(g_status, sizeof(g_status), "%s", T("不是经典局求生者", "not a survivor in a classic match"));
+                prev_inc = true;
+                usleep(200000);
+                continue;
+            }
         }
 
         State s;

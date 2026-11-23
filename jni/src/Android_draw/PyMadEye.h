@@ -27,6 +27,7 @@
 #include <cmath>
 #include "PyCore.h"
 #include "PyScene.h"
+#include "GameCtx.h"
 
 namespace PyMadEye {
 
@@ -144,12 +145,15 @@ static void thread_main()
     MapState last;
     bool last_ok = false;
     while (true) {
-        if (!enabled || !PyScene::in_battle() || !PyRoot::ensure()) {
+        // 场合：经典局 + 监管 + 疯眼(pid 80)。原来只判局内，非疯眼也每 100ms 去找地图界面
+        const GameCtx::Ctx gc = GameCtx::get();
+        const bool ctx_ok = gc.classic() && gc.hunter() && gc.pid == 80;
+        if (!enabled || !ctx_ok || !PyRoot::ensure()) {
             int w = 1 - g_active.load();
             g_state[w] = MapState();
             g_active = w;
             if (!enabled) snprintf(g_status, sizeof(g_status), "%s", T("未开启", "off"));
-            else if (!PyScene::in_battle()) snprintf(g_status, sizeof(g_status), "%s", T("不在局内", "not in match"));
+            else if (!ctx_ok) snprintf(g_status, sizeof(g_status), "%s", T("不是经典局的疯眼", "not Mad Eyes in a classic match"));
             last_ok = false;
             usleep(200 * 1000);
             continue;

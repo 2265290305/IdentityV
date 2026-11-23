@@ -33,6 +33,7 @@
 #include "PyCore.h"
 #include "PySelf.h"
 #include "PyProgress.h"
+#include "GameCtx.h"
 
 namespace WaxAim {
 
@@ -748,12 +749,14 @@ static void thread_main()
         const char *why = "";
         uint64_t md = PyCore::game_kernel_dict(why);
         int pid = -1; float lp = 0, l0 = DEF_LMT_LO, l1 = DEF_LMT_HI; bool spray = false;
-        if (!md || !read_cam(md, pid, lp, spray, l0, l1, why)) { snprintf(st.why, sizeof(st.why), "%s", why); publish(); continue; }
+        if (!md || !read_cam(md, pid, lp, spray, l0, l1, why)) { GameCtx::g_pid = -1; snprintf(st.why, sizeof(st.why), "%s", why); publish(); continue; }
         st.read_ok = true; st.pid = pid;
+        GameCtx::g_pid = pid;                                       // 场合判断的角色 pid(见 GameCtx.h)
         res.last_pitch = st.last_pitch = lp; res.spraying = st.spraying = spray;
         res.lmt0 = st.lmt0 = l0; res.lmt1 = st.lmt1 = l1;
         // pid 不论开没开都读：准星按角色记位置要用它。蜡像师功能关着时到这里就停
-        res.is_wax = st.is_wax = enabled && (pid == WAX_PID) && PySelf::camp() == 1;
+        // 场合：经典局 + 监管 + 蜡像师
+        res.is_wax = st.is_wax = enabled && (pid == WAX_PID) && PySelf::camp() == 1 && PyScene::in_battle();
         if (!res.is_wax) { publish(); continue; }
         if (tick++ % 60 == 0) {                                     // 约 1 秒：scene_id / 室内标记
             int sid = read_scene_id(md);

@@ -21,6 +21,8 @@
 #include "PyItems.h"
 #include "PyKnight.h"
 #include "PyMadEye.h"
+#include "PyHideSeek.h"
+#include "GameCtx.h"
 #include "WaxAim.h"
 #include <linux/input.h>
 #include <sstream>
@@ -163,8 +165,10 @@ static bool show_draw_Prop = false;//道具
 static bool show_draw_Genius = true;//天赋/辅助特质(走 CPython 链路，见 PyGenius.h)
 static bool show_draw_prophet = true;//预知监管者
 static bool redqueenmod = true;//红夫人模式(默认开：只在我是红夫人、镜子瞄准/放下时才画)
-static bool copycat_mode = false;//模仿者模式：角色名换成"N号 身份"，按阵营着色(见 PySelf.h 模仿者模式那节)
-static bool waterfight_mode = false;//林中童话(娱乐模式,底层打水仗)：独立绘制玩家(动物阵营配色)+物资，见 PyWaterFight.h
+// 娱乐模式开关(2026-11-19 改)：勾选框只代表用户的选择，代码永远不改它；只在对应模式的局里生效(见 Draw_Main 开头 *_on)
+static bool copycat_on = false, waterfight_on = false;   // 本帧是否生效 = 开关 && 场合
+static bool copycat_mode = true;//模仿者模式：角色名换成"N号 身份"，按阵营着色(见 PySelf.h 模仿者模式那节)
+static bool waterfight_mode = true;//林中童话(娱乐模式,底层打水仗)：独立绘制玩家(动物阵营配色)+物资，见 PyWaterFight.h
 static bool show_draw_secret_mechine = true;//密码机(含破译进度/进度条/最后一台)
 static bool show_draw_Role = false;//角色
 static bool show_draw_touch = false;//孽蜥
@@ -249,6 +253,8 @@ static const CfgItem CFG_ITEMS[] = {
     {"shot_hide_menu", CFG_BOOL, &shot_hide_menu},
     // 疯眼
     {"madeye_map", CFG_BOOL, &PyMadEye::enabled},
+    // 捉迷藏
+    {"hideseek_draw", CFG_BOOL, &PyHideSeek::enabled},
     // 自动盖板
     {"pallet_enabled", CFG_BOOL, &AutoPallet::enabled},           {"pallet_show_range", CFG_BOOL, &AutoPallet::show_range},
     {"pallet_show_touch", CFG_BOOL, &AutoPallet::show_touch_point}, {"pallet_touch_x", CFG_FLOAT, &AutoPallet::touch_x},
@@ -760,6 +766,20 @@ static std::atomic<bool> g_rescan_req{false};
 static std::atomic<bool> g_scan_busy{false};
 static std::atomic<uint32_t> g_scan_gen{0};
 static std::atomic<int> g_diag_lines{0};  // 一次运行最多打 400 行，防刷屏
+static void diag_log_cap(std::atomic<int> &counter, int cap, const char *fmt, va_list ap)
+{
+    if (counter.fetch_add(1) >= cap) return;
+    vprintf(fmt, ap);
+    fflush(stdout);
+}
+// 【监管消失】诊断单独一份额度(2026-11-19)：旧 [框诊断] 每局会记一堆"相机背后"短片段，共用 400 行时多打几局就挤没了
+static std::atomic<int> g_hdiag_lines{0};
+static void hdiag_log(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    diag_log_cap(g_hdiag_lines, 300, fmt, ap);
+    va_end(ap);
+}
 static void diag_log(const char *fmt, ...)
 {
     if (g_diag_lines.fetch_add(1) >= 400) return;
@@ -1482,6 +1502,8 @@ void read_thread(long int PD1,long int PD2,long int PD3)
     PyKnight::start(libbase);
     // 疯眼控制台第一层地图：读 UIBattleMonitorTop 的换算参数，绘制侧把求生者画上去(见 PyMadEye.h)，100ms 一轮
     PyMadEye::start(libbase);
+    // 捉迷藏：变身单位[1027]的道具对象，100ms 一轮(本局没有时 500ms)，见 PyHideSeek.h
+    PyHideSeek::start(libbase);
     // 蜡像师喷蜡辅助瞄准：独立线程 33ms 一轮，只在我是蜡像师时算(见 WaxAim.h)
     WaxAim::start(libbase);
     // 自动盖板：独立线程 10ms 一轮，板子列表由下面的读取循环每轮发布过去
@@ -1686,7 +1708,14 @@ void read_thread(long int PD1,long int PD2,long int PD3)
     	        g_name_cache[cur_obj] = std::make_pair(chain_head, filter_class_name);
     	    }
 
-    	    if (boards_n < AutoPallet::MAX_BOARDS && filter_class_name.find("woodplane") != std::string::npos) {
+    	    // 捉迷藏：板子本身也能变(变身道具类名 militaryfactory_prop_woodplane001_dmm_c.gim，11-19 日志)，
+    	    // 变身道具不是板子 —— 排除 _dmm_c(变身用的替换模型，含切走后缓存着的旧道具)和当前所有变身单位的道具对象
+    	    bool is_disguise = filter_class_name.find("_dmm_c") != std::string::npos;
+    	    if (!is_disguise && filter_class_name.find("woodplane") != std::string::npos) {
+    	        const PyHideSeek::Snap hs = PyHideSeek::snapshot();
+    	        for (int k = 0; k < hs.n; k++) if (hs.e[k].obj == cur_obj) { is_disguise = true; break; }
+    	    }
+    	    if (boards_n < AutoPallet::MAX_BOARDS && !is_disguise && filter_class_name.find("woodplane") != std::string::npos) {
     	        bool seen = false;
     	        for (int k = 0; k < boards_n; k++) if (boards_local[k] == cur_obj) { seen = true; break; }
     	        if (!seen) boards_local[boards_n++] = cur_obj;
@@ -2334,25 +2363,31 @@ static void draw_crosshair(ImDrawList *Draw)
 }
 
 void Draw_Main(ImDrawList *Draw){
-    // 进模仿者局自动打开「模仿者」(同手动勾选：关掉预知监管/林中童话)。每局只开一次，回大厅才复位 ——
-    // copycat_active() 开会时锚点读不到会短暂变 false，按上升沿判会把局中手动关掉的开关又打开
+    // 娱乐模式：开关 && 当前就是该模式的局才生效(2026-11-19，取代原来的进局自动开/出局自动关 —— 用户：乱开乱关有失控感)。
+    // 模式来自 PyScene(局内界面键 UIBattleCopycat / UIBattleWaterFight，std_pyc get_ui_battle_name 确认)，阶段读失败时沿用上次的模式；
+    // 模仿者另认 copycat_active()(老判据，上机验过)。不再互相关掉/关预知：各自只在自己的模式生效，不会同时生效
     {
-        static bool cc_auto_done = false;
-        if (PySelf::in_lobby()) cc_auto_done = false;
-        else if (!cc_auto_done && PySelf::copycat_active()) {
-            copycat_mode = true; show_draw_prophet = false; waterfight_mode = false;
-            cc_auto_done = true;
+        const PyCore::Mode md = PyScene::mode();
+        copycat_on = copycat_mode && (md == PyCore::MODE_COPYCAT || PySelf::copycat_active());
+        waterfight_on = waterfight_mode && md == PyCore::MODE_WATERFIGHT;
+        static bool was_match = false;
+        if (PyScene::in_match() && !was_match) {
+            const GameCtx::Ctx gc = GameCtx::get();
+            printf("[场合] 进局 模式=%s 阵营=%d 变身=%d pid=%d 林中童话生效=%d 模仿者生效=%d\n",
+                   GameCtx::mode_name(gc.mode), gc.side, (int)gc.disguised, gc.pid, (int)waterfight_on, (int)copycat_on);
+            fflush(stdout);
         }
+        was_match = PyScene::in_match();
     }
-    PySelf::set_copycat_book(copycat_mode);        // 身份簿只在开关打开时记，见 PySelf.h
-    PyWaterFight::set_enabled(waterfight_mode);    // 林中童话关着时它的线程不读内存，见 PyWaterFight.h
+    PySelf::set_copycat_book(copycat_on);          // 身份簿只在生效时记，见 PySelf.h
+    PyWaterFight::set_enabled(waterfight_on);      // 林中童话不生效时它的线程不读内存，见 PyWaterFight.h
     PyItems::set_enabled(show_draw_Prop);          // 道具白名单同理，见 PyItems.h
     // 骑士预测：开关开着、局内、我是监管(操控梦之信徒时 camp=236)才读
     PyKnight::set_enabled(fi_knight_on && PyScene::in_battle() && (PySelf::camp() == 1 || PySelf::camp() == 236));
     if (libbase == 0 || read_state == 0) return;  // 数据未就绪，跳过本帧绘制
     xhair_follow_role();                           // 准星位置跟着当前角色走
     // 夫人模式只在「我是监管且是红夫人(pid 85)」时生效；求生者那边的镜中红夫人另有绘制，不受它管
-    const bool queen_on = redqueenmod && PySelf::camp() == 1 && WaxAim::status().pid == 85;
+    const bool queen_on = redqueenmod && PyScene::in_battle() && PySelf::camp() == 1 && WaxAim::status().pid == 85;   // 场合：经典局 + 监管 + 红夫人
     int char_count = 0;
 
     // ---- 自身锚点：引擎自己持有的答案。相机深度启发式兜底已停用，这是唯一来源 ----
@@ -2492,7 +2527,7 @@ void Draw_Main(ImDrawList *Draw){
     // 玩家按 water_fight_identity 动物阵营上色(同阵营两名队友同色)、上动物名下距离、不画射线；
     // 物资(箱子/掉落)白点、水平 10m 去重。数据来自 PyWaterFight(Python 层，AOI 内可见)。
     // 自身坐标取自快照里的 is_self 玩家(WaterFight 玩家 model_path=None，没有经典锚点)。
-    if (waterfight_mode) {
+    if (waterfight_on) {
         float sx0 = 0, sh0 = 0, sz0 = 0; int self_team = 0;
         bool has_self = PyWaterFight::self_ref(sx0, sh0, sz0, self_team);
         // ---- 玩家 ----
@@ -2557,7 +2592,8 @@ void Draw_Main(ImDrawList *Draw){
     }
 
     // 模仿者局没有监管，类名兜底会把场景里的 chr\boss\spkantan(磁铁)当成监管报出来，不显示
-    if (show_draw_prophet && !PySelf::copycat_active()){
+    // 场合：局外(大厅/准备)照常；局内只在经典局显示(娱乐模式不需要)
+    if (show_draw_prophet && !PySelf::copycat_active() && (!PyScene::in_match() || PyScene::in_battle())){
         if (PyScene::in_lobby()){
             // 大厅：不报上一局残留的监管名，改显示运行状态(绿字)
             const char *ok = T("当前运行正常", "Running normally");
@@ -2678,7 +2714,7 @@ void Draw_Main(ImDrawList *Draw){
     // ===== 固定信息(屏幕坐标 HUD 汇总，增量叠加，不改上面任何现有逻辑) =====
     // A. 密码机 / 大门 面板(左中)。破译未满 5 台时列有进度(>0)且未破译满的机器；
     //    全部破译完后改画两扇门进度(门数据是现有的 PyProgress 门缓冲)。
-    if (fi_gen_on && PyProgress::available()){
+    if (fi_gen_on && PyScene::in_battle() && PyProgress::available()){   // 场合：经典局
         float x = fi_gen_x, y = fi_gen_y, sz = fi_gen_size;
         float bar_w = sz * 7.0f, bar_h = sz * 0.8f, gap = sz * 0.4f, line_h = sz + 6.0f;
         int decoded = PyProgress::decoded_count();
@@ -2992,7 +3028,7 @@ void Draw_Main(ImDrawList *Draw){
     // 会议阶段(2026-11-10)：人全挤在桌边、相机贴脸，不画 in-world，改画固定列表(位置/字号 fi_cc_*，在「固定信息」里调)。
     // 列表 = 身份簿：号码 身份 状态，阵营配色，死人灰色
     const bool cc_meeting = PySelf::copycat_meeting();
-    if (copycat_mode && cc_meeting) {
+    if (copycat_on && cc_meeting) {
         PySelf::CopycatBook book = PySelf::copycat_book();
         float x = fi_cc_x, y = fi_cc_y, sz = fi_cc_size;
         for (int k = 0; k < PySelf::MAX_COPYCAT; k++) {
@@ -3013,7 +3049,7 @@ void Draw_Main(ImDrawList *Draw){
     // 导演操控傀儡(2026-11-10)：会议中"离开会议"去原地图刀分身。会议桌边的真人不画，画已摆出的 [1210] 分身，
     // 标被复制那个人的「N号 身份」(阵营配色)，距离按傀儡位置算；本轮刀人目标身份的分身加红色射线
     const bool cc_director = PySelf::director_puppet_mode();
-    if (copycat_mode && cc_director && !cc_meeting) {
+    if (copycat_on && cc_director && !cc_meeting) {
         PySelf::CopycatBook book = PySelf::copycat_book();
         PySelf::DirectorView dv = PySelf::director_view();
         for (int k = 0; k < PySelf::MAX_COPYCAT; k++) {
@@ -3048,7 +3084,7 @@ void Draw_Main(ImDrawList *Draw){
                 ImGui::GetForegroundDrawList()->AddLine({px, 160}, {bx1 + bw/2, by1}, ImColor(255, 40, 40, 255), 3);
         }
     }
-    if (copycat_mode && !cc_meeting && !cc_director) {
+    if (copycat_on && !cc_meeting && !cc_director) {
         PySelf::CopycatBook book = PySelf::copycat_book();
         for (int k = 0; k < PySelf::MAX_COPYCAT; k++) {
             const PySelf::CopycatSeat &st = book.seat[k];
@@ -3403,7 +3439,7 @@ void Draw_Main(ImDrawList *Draw){
         // 模仿者模式开着且身份簿有内容：按簿子过滤(只画簿子里的活人)。开会阶段 Python 页被换出，
         // 本体集合读不全甚至整个不可用，那时退回按类名画会把尸体、鬼魂、石像全画出来。
         // 拿得到 unit.position 的人已经在上面按坐标画过了，这里跳过，只给坐标读不到的人兜底
-        const bool cc_filter = copycat_mode && PySelf::copycat_book_ready();
+        const bool cc_filter = copycat_on && PySelf::copycat_book_ready();
         if (cc_filter && (data[i].camp == 1 || data[i].camp == 2)
             && (strstr(data[i].class_name, "player") != NULL || strstr(data[i].class_name, "boss") != NULL)) {
             int ident_unused = 0, cc_seat = 0;
@@ -3571,7 +3607,7 @@ void Draw_Main(ImDrawList *Draw){
                     // 模仿者模式：名字换成"N号 身份"，文字和方框按阵营着色(侦探团蓝/模仿者红/中立黄)。
                     // 身份进局约 2 秒后才赋值，之前只有号码、画白色；不是模仿者玩家本体的对象照旧画角色名
                     int cc_identity = 0, cc_seat = 0;
-                    bool cc = copycat_mode && PySelf::copycat_identity(data[i].obj, cc_identity, cc_seat);
+                    bool cc = copycat_on && PySelf::copycat_identity(data[i].obj, cc_identity, cc_seat);
                     // 约瑟夫镜世界(按身份固定，不再按我所在世界翻转)：
                     //   echo=镜像投影(白框，静止死物)；真人=绿/红框 + 名字后缀标它自己在哪个世界
                     bool joseph = PySelf::is_joseph_match();
@@ -3679,7 +3715,7 @@ void Draw_Main(ImDrawList *Draw){
                         }
                     }
 
-                    if (show_draw_Line && !copycat_mode && !echo){   // 模仿者模式、约瑟夫镜像投影不画射线(用户要求)
+                    if (show_draw_Line && !copycat_on && !echo){   // 模仿者模式、约瑟夫镜像投影不画射线(用户要求)
                         ImGui::GetForegroundDrawList()->AddLine({px, 160},{X1 + W/2, Y1}, ImColor(255, 255, 255),2);
                     }
                 }
@@ -3742,7 +3778,7 @@ void Draw_Main(ImDrawList *Draw){
         last_mi = mirror_img; last_up = up;
     }
     if (mi_read && mi_c[0] != 0 && mi_c[2] != 0 && mi_c[1] > -300
-        && has_auth_self && self_camp == 2) {
+        && has_auth_self && self_camp == 2 && PyScene::in_battle()) {   // 场合：经典局 + 求生者
         float qx = mi_c[0], qh = mi_c[1], qy = mi_c[2];
         float cam = matrix[3]*qx + matrix[7]*qh + matrix[11]*qy + matrix[15];
         float d = sqrt(pow(qx - Z.X, 2) + pow(qy - Z.Y, 2) + pow(qh - Z.Z, 2)) / dist_scale;
@@ -3775,6 +3811,144 @@ void Draw_Main(ImDrawList *Draw){
         }
     }
 
+    // ---- 捉迷藏：真人变身后的道具(units_by_type[1027].model+0x20，见 PyHideSeek.h) ----
+    // 本体被游戏挪到 (-2000,-2000,-2000) 藏起来，主循环按地下过滤掉了；这里按道具对象的场景坐标画，
+    // 道具对象读不到/在地下时退回 unit.position。名字 = 本体在 data[] 里的翻译名。我自己的不画
+    if (PyHideSeek::enabled) {
+        const PyHideSeek::Snap hs = PyHideSeek::snapshot();
+        for (int k = 0; k < hs.n; k++) {
+            const PyHideSeek::Disguise &e = hs.e[k];
+            if (e.mine || (self_obj != 0 && e.obj == self_obj)) continue;
+            // 还没变成道具(第一次变身前 / 变回人)：不是伪装，人本体照常由主循环画。11-19 监管视角见过第一次变身前画出一个地下的青框
+            if (!e.transformed) continue;
+            float c[3] = {0, 0, 0};
+            uint64_t hc = e.obj ? SceneLayout::coor(e.obj) : 0;
+            bool ok = hc && vm_readv(hc + 0xa0, c, 12) && std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2])
+                      && !(c[0] == 0 && c[2] == 0) && c[1] > -300;
+            if (!ok && e.pos_ok && e.pos[1] > -300) { c[0] = e.pos[0]; c[1] = e.pos[1]; c[2] = e.pos[2]; ok = true; }
+            if (!ok) continue;
+            float qx = c[0], qh = c[1], qy = c[2];
+            float cam = matrix[3]*qx + matrix[7]*qh + matrix[11]*qy + matrix[15];
+            float d = sqrt(pow(qx - Z.X, 2) + pow(qy - Z.Y, 2) + pow(qh - Z.Z, 2)) / dist_scale;
+            if (cam <= 0.01f || d >= 300) continue;
+            float cx = px + (matrix[0]*qx + matrix[4]*qh + matrix[8]*qy + matrix[12]) / cam * px;
+            float cy = py - (matrix[1]*qx + matrix[5]*(qh + 8.5f) + matrix[9]*qy + matrix[13]) / cam * py;
+            float cw = py - (matrix[1]*qx + matrix[5]*(qh + 28.5f) + matrix[9]*qy + matrix[13]) / cam * py;
+            float bh = cy - cw, bw = bh / 2;
+            if (bw <= 0) continue;
+            float bx1 = cx - bh / 4, by1 = cy - bh / 2;
+            char nm[300];
+            const char *who = nullptr;
+            for (int i = 0; i < data_count && e.owner_body; i++)
+                if (data[i].obj == e.owner_body && data[i].str[0]) { who = data[i].str; break; }
+            if (who) snprintf(nm, sizeof(nm), T("%s(变身)", "%s (disguised)"), who);
+            else     snprintf(nm, sizeof(nm), "%s", e.transformed ? T("变身的人", "Disguised") : T("变身中", "Disguising"));
+            const ImColor hcol(0, 220, 255, 255);
+            const float hfs = ImGui::GetFontSize() * 0.9f;
+            ImVec2 ts = fi_calc(hfs, nm);
+            fi_text(Draw, bx1 + bw/2 - ts.x/2, by1 - hfs - 12.0f, hfs, hcol, nm);
+            if (show_draw_Rect) corner_box({bx1, by1}, {bx1 + bw, by1 + bh}, hcol, 3, 0, 1.8f);
+            if (show_draw_Distance) {
+                char dt[24];
+                snprintf(dt, sizeof(dt), T("%d 米", "%d m"), (int)d);
+                ImVec2 ds = fi_calc(hfs, dt);
+                fi_text(Draw, bx1 + bw/2 - ds.x/2, by1 + bh + 10, hfs, hcol, dt);
+            }
+        }
+    }
+
+    // ---- 【临时诊断】监管本体整个消失(方框和骨骼都没了)，2026-11-19 用户报红夫人本体消失一阵 ----
+    // 下面那个缺框诊断只管"骨骼画了、方框没画"，两边一起没了时不触发。这里我是求生者时对每个监管本体按两条绘制路径
+    // 各自的过滤顺序重查一遍(相机背后/太远这类正常情况不算)，一段异常开始打一行(原因 + 两份坐标)，结束打一行(持续帧数 +
+    // Python 侧 unit.position 真值，开始时向 PySelf 要一份)。猜测：+0xa0 位置字段暂时在地下而世界矩阵在地面(SKILL #39/#48)
+    if (has_auth_self && self_camp == 2) {
+        // 短于 HDIAG_MIN_FRAMES 的片段不记(11-20 首次上机：100 行里大半是 1 帧的"骨骼读不到"，肉眼看不到，会挤掉额度)。
+        // 开始行/真值行先存着，片段够长才一起打出来
+        static const int HDIAG_MIN_FRAMES = 6;
+        struct HEp { int frames; char box_r[24], bone_r[24]; uint32_t truth_seq; bool truth_done, logged; char start_msg[512], truth_msg[256]; };
+        static std::unordered_map<uint64_t, HEp> heps;
+        uint64_t hbs[PySelf::MAX_HUNTERS];
+        int hn = PySelf::butcher_bodies(hbs, PySelf::MAX_HUNTERS);
+        bool seen[PySelf::MAX_HUNTERS] = {false};
+        for (int u = 0; u < hn; u++) {
+            const uint64_t M = hbs[u];
+            if (M == 0 || M == self_obj) continue;
+            // 方框路径(主循环)：data[] 里的 objcoor(读线程缓存) -> 原点/地下；另有废弃模型、镜中红夫人两道跳过
+            const char *box_r = "";
+            int idx = -1;
+            for (int i = 0; i < data_count; i++) if (data[i].obj == M) { idx = i; break; }
+            float bc[3] = {0, 0, 0};
+            if (idx < 0) box_r = "不在data[]";
+            else if (PySelf::is_stale_model(M)) box_r = "废弃模型名单";
+            else if (mirror_img != 0 && M == mirror_img) box_r = "当成镜中红夫人";
+            else if (!vm_readv(data[idx].objcoor + 0xa0, bc, 12)) box_r = "坐标读失败";
+            else if (bc[0] == 0 || bc[2] == 0) box_r = "原点";
+            else if (bc[1] <= -300) box_r = "地下";
+            // 骨骼路径：每帧现取的坐标结构 -> 原点/地下 -> 骨骼读取
+            const char *bone_r = "";
+            uint64_t oc = SceneLayout::coor(M);
+            float pc[3] = {0, 0, 0}, wm[16] = {0};
+            bool pc_ok = oc && vm_readv(oc + 0xa0, pc, 12);
+            if (oc) vm_readv(oc + 0x1C0, wm, 64);
+            if (!pc_ok) bone_r = "坐标读失败";
+            else if (pc[0] == 0 || pc[2] == 0) bone_r = "原点";
+            else if (pc[1] <= -300) bone_r = "地下";
+            else if (show_draw_Bones) {
+                NativeBones::Skeleton sk;
+                if (!NativeBones::read_unit(M, false, sk) || !sk.valid) bone_r = "骨骼读不到";
+            }
+            const bool bad = box_r[0] || bone_r[0];
+            auto it = heps.find(M);
+            if (bad) {
+                seen[u] = true;
+                if (it == heps.end()) {
+                    HEp ep{};
+                    ep.frames = 1;
+                    ep.truth_seq = PySelf::g_truth_seq.load();
+                    snprintf(ep.box_r, sizeof(ep.box_r), "%s", box_r);
+                    snprintf(ep.bone_r, sizeof(ep.bone_r), "%s", bone_r);
+                    snprintf(ep.start_msg, sizeof(ep.start_msg),
+                             "[监管消失] 开始 本体0x%llx 类名=%s 方框原因=%s 骨骼原因=%s 位置+0xa0(现取)=(%.1f,%.1f,%.1f) "
+                             "data里objcoor的+0xa0=(%.1f,%.1f,%.1f) objcoor一致=%d 世界矩阵平移=(%.1f,%.1f,%.1f) 自身=(%.1f,%.1f,%.1f)\n",
+                             (unsigned long long)M, idx >= 0 ? data[idx].class_name : "?", box_r[0] ? box_r : "-", bone_r[0] ? bone_r : "-",
+                             pc[0], pc[1], pc[2], bc[0], bc[1], bc[2], idx >= 0 && (uint64_t)data[idx].objcoor == oc,
+                             wm[12], wm[13], wm[14], Z.X, Z.Z, Z.Y);
+                    it = heps.emplace(M, ep).first;
+                    PySelf::g_truth_want = true;          // 要一份 unit.position
+                } else {
+                    it->second.frames++;
+                }
+                if (!it->second.logged && it->second.frames >= HDIAG_MIN_FRAMES) {
+                    it->second.logged = true;
+                    hdiag_log("%s", it->second.start_msg);
+                    if (it->second.truth_msg[0]) hdiag_log("%s", it->second.truth_msg);
+                }
+            }
+            if (it != heps.end() && !it->second.truth_done && PySelf::g_truth_seq.load() != it->second.truth_seq) {
+                it->second.truth_done = true;
+                std::lock_guard<std::mutex> lk(PySelf::g_truth_mu);
+                for (int t = 0; t < PySelf::g_truth_n; t++)
+                    if (PySelf::g_truth[t].body == M) {
+                        snprintf(it->second.truth_msg, sizeof(it->second.truth_msg),
+                                 "[监管消失] 真值 本体0x%llx unit.position=(%.1f,%.1f,%.1f)%s 模型=%s\n", (unsigned long long)M,
+                                 PySelf::g_truth[t].pos[0], PySelf::g_truth[t].pos[1], PySelf::g_truth[t].pos[2],
+                                 PySelf::g_truth[t].pos_ok ? "" : "(读不到)", PySelf::g_truth[t].path);
+                        if (it->second.logged) hdiag_log("%s", it->second.truth_msg);
+                    }
+            }
+        }
+        for (auto it = heps.begin(); it != heps.end();) {
+            bool still = false;
+            for (int u = 0; u < hn; u++) if (hbs[u] == it->first && seen[u]) { still = true; break; }
+            if (still) { ++it; continue; }
+            if (it->second.logged)
+                hdiag_log("[监管消失] 结束 本体0x%llx 持续 %d 帧 开始时 方框原因=%s 骨骼原因=%s 拿到真值=%d\n",
+                         (unsigned long long)it->first, it->second.frames, it->second.box_r[0] ? it->second.box_r : "-",
+                         it->second.bone_r[0] ? it->second.bone_r : "-", (int)it->second.truth_done);
+            it = heps.erase(it);
+        }
+    }
+
     // ---- 【临时诊断】骨骼画了、方框那段却没走到的本体 ----
     // 原因按主循环的过滤顺序重查一遍(-1 = 设计上就不画框，不记)。一个"缺框片段"结束时打一行：
     // 持续帧数 / 开始那帧的原因 / 片段内有没有撞上读线程改写 data[](撕裂窗口) / objcoor 跟 [M+0x28] 对不对得上
@@ -3792,7 +3966,7 @@ void Draw_Main(ImDrawList *Draw){
             if (strstr(e.class_name, "buzz") || strstr(e.class_name, "nvyao.gim")) return 12;
             if (self_obj != 0 && M == self_obj) return -1;
             if ((e.camp == 1 || e.camp == 2) && PySelf::in_lobby()) return 3;
-            if (copycat_mode) return -1;
+            if (copycat_on) return -1;
             if ((e.camp == 1 || e.camp == 2) && PySelf::body_set_ready()
                 && (strstr(e.class_name, "player") || strstr(e.class_name, "boss")) && !PySelf::is_body(M)) return 5;
             float c[3] = {0, 0, 0};
@@ -4043,6 +4217,15 @@ static bool sub_fold(const char *cn, const char *en, const char *id, bool on, bo
     return open;
 }
 
+// 复选框后面跟状态(同 sub_fold)：关闭 / 待命 灰、生效中 绿
+static void mode_state(bool on, bool active)
+{
+    ImGui::SameLine();
+    if (!on)         ImGui::TextDisabled("%s", T("关闭", "off"));
+    else if (active) ImGui::TextColored(ImVec4(0.4f, 1, 0.4f, 1), "%s", T("生效中", "active"));
+    else             ImGui::TextDisabled("%s", T("待命", "standby"));
+}
+
 // 选项后面的灰色 (?)：手指按住显示说明(触屏松手后提示会留着，点别处消失)
 static void help_marker(const char *zh, const char *en)
 {
@@ -4161,9 +4344,11 @@ void Layout_tick_UI(bool *main_thread_flag) {
             static const char *PH_CN[] = {"阶段未知", "大厅", "准备", "局内"};
             static const char *PH_EN[] = {"phase ?", "lobby", "prep", "in match"};
             len += snprintf(row + len, sizeof(row) - len, "%s", (g_english ? PH_EN : PH_CN)[(int)PyScene::phase() & 3]);
-            if (PyScene::in_battle()) {
-                int cp = PySelf::camp();
-                const char *camp_s = cp == 2 ? T("求生者", "Survivor") : (cp == 1 || cp == 236) ? T("监管", "Hunter") : nullptr;
+            if (PyScene::in_match()) {
+                const GameCtx::Ctx gc = GameCtx::get();
+                const char *camp_s = gc.disguised ? T("求生者(变身中)", "Survivor (disguised)")
+                                   : gc.side == GameCtx::SIDE_SURVIVOR ? T("求生者", "Survivor")
+                                   : gc.side == GameCtx::SIDE_HUNTER ? T("监管", "Hunter") : nullptr;
                 if (camp_s) len += snprintf(row + len, sizeof(row) - len, "  %s", camp_s);
                 // 角色名：自身锚点在 data[] 里的翻译名；没有就按 pid 查监管表，再没有写 pid
                 const char *role = nullptr;
@@ -4174,8 +4359,7 @@ void Layout_tick_UI(bool *main_thread_flag) {
                 if (!role && rpid > 0) role = getboss_by_pid(rpid);
                 if (role) len += snprintf(row + len, sizeof(row) - len, "  %s", role);
                 else if (rpid > 0) len += snprintf(row + len, sizeof(row) - len, "  pid %d", rpid);
-                const char *mode = PySelf::copycat_active() ? T("模仿者", "Copycat")
-                                 : (waterfight_mode && PyWaterFight::available()) ? T("林中童话", "Forest's Fable")
+                const char *mode = gc.mode != PyCore::MODE_CLASSIC ? GameCtx::mode_name(gc.mode)
                                  : PySelf::butcher_count() >= 2 ? T("联合狩猎", "Joint Hunt")
                                  : T("普通局", "Normal");
                 snprintf(row + len, sizeof(row) - len, "  %s", mode);
@@ -4256,9 +4440,9 @@ void Layout_tick_UI(bool *main_thread_flag) {
             if (ImGui::BeginTable("##draw_tbl", 2, ImGuiTableFlags_SizingFixedFit)) {
                 ImGui::TableNextColumn();
                 // 预知监管和模仿者模式互斥(模仿者局没有监管)
-                if (ImGui::Checkbox(T("预知监管", "Hunter Prophet"), &show_draw_prophet) && show_draw_prophet) { copycat_mode = false; waterfight_mode = false; }
-                help_marker("屏幕顶部显示本局监管名字，准备阶段就能看到。打开会关掉模仿者/林中童话",
-                            "Show this match's hunter at the top, already in the lobby. Turns off Copycat / Forest's Fable");
+                ImGui::Checkbox(T("预知监管", "Hunter Prophet"), &show_draw_prophet);
+                help_marker("屏幕顶部显示本局监管名字，准备阶段就能看到。局内只在经典局显示",
+                            "Show this match's hunter at the top, already in the lobby. In match: classic matches only");
 
                 ImGui::TableNextColumn();
                 ImGui::Checkbox(T("绘制道具", "Draw Items"), &show_draw_Prop);
@@ -4408,10 +4592,18 @@ void Layout_tick_UI(bool *main_thread_flag) {
         // 开会阶段页被换出读不到时沿用(见 PySelf.h 身份簿)。关掉开关簿子清空
         if (ImGui::CollapsingHeader(T("娱乐模式###fun", "Fun Modes###fun"))) {
             // 林中童话(打水仗 BR)：独立绘制玩家(动物阵营配色)+物资。开着自动关模仿者和预知监管
-            if (ImGui::Checkbox(T("林中童话", "Forest's Fable"), &waterfight_mode) && waterfight_mode) { copycat_mode = false; show_draw_prophet = false; }
-            if (waterfight_mode) ImGui::Text("%s", PyWaterFight::status_text());
-            if (ImGui::Checkbox(T("模仿者", "Copycat"), &copycat_mode) && copycat_mode) { show_draw_prophet = false; waterfight_mode = false; }
-            if (copycat_mode) {
+            // 三个开关代码都不会去改，只在对应模式的局里生效；后面跟状态(关闭/待命/生效中)
+            const PyCore::Mode fun_md = PyScene::mode();
+            ImGui::Checkbox(T("林中童话", "Forest's Fable"), &waterfight_mode);
+            mode_state(waterfight_mode, waterfight_on);
+            if (waterfight_on) ImGui::Text("%s", PyWaterFight::status_text());
+            ImGui::Checkbox(T("捉迷藏(画变身的人)", "Hide & Seek (disguised players)"), &PyHideSeek::enabled);
+            mode_state(PyHideSeek::enabled, PyHideSeek::enabled && fun_md == PyCore::MODE_HIDESEEK);
+            help_marker("把变成道具的真人画出来(青色)，自己的不画", "Draw real players disguised as props (cyan), except yourself");
+            if (PyHideSeek::enabled && fun_md == PyCore::MODE_HIDESEEK) ImGui::Text("%s", PyHideSeek::status_text());
+            ImGui::Checkbox(T("模仿者", "Copycat"), &copycat_mode);
+            mode_state(copycat_mode, copycat_on);
+            if (copycat_on) {
                 PySelf::CopycatBook book = PySelf::copycat_book();
                 int known = 0, with_id = 0;
                 for (int k = 0; k < PySelf::MAX_COPYCAT; k++)
@@ -4515,7 +4707,7 @@ void Layout_tick_UI(bool *main_thread_flag) {
 
     // 监管天赋树(径向图)：独立可拖动/缩放窗口。数据用 Info.genius_levels[1..40]，纯显示。
     // 跟主菜单一样绑音量键(show_window)：音量下一起隐藏、音量上一起显示。
-    if (show_genius_tree && show_window) {
+    if (show_genius_tree && show_window) {   // 不按场合隐藏(用户 11-19)：大厅里就能看到、拖动调位置，进局数据一到立刻显示
         float side = displayInfo.height * 0.8f;          // 默认占 80% 屏高(正方形)
         ImGui::SetNextWindowSize(ImVec2(side, side), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowBgAlpha(panel_alpha);

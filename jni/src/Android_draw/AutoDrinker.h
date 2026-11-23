@@ -236,6 +236,10 @@ static void thread_main()
     while (true) {
         if (!enabled) { publish_off(T("未开启", "off")); usleep(200000); continue; }
         if (!PyRoot::g_ready.load()) { fail(T("Python 层未就绪", "Python not ready"), 200); continue; }
+        {   // 场合：经典局 + 能操作的求生者(角色在下面按 g_unit.pid 判)
+            const GameCtx::Ctx gc = GameCtx::get();
+            if (!(gc.classic() && gc.survivor())) { fail(T("不是经典局求生者", "not a survivor in a classic match"), 300); continue; }
+        }
 
         const char *why = "";
         uint64_t md = PyCore::game_kernel_dict(why);

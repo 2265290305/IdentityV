@@ -393,9 +393,17 @@ inline uint64_t get_scene_obj(uint64_t model_obj)
 // reason 回命中的那个 key(= 007 domain 的 selection_reason)。走链见 idv-reverse-resume SKILL「区分三个阶段」。
 // 与 units_by_type 键 1/2(uses_battle_world)互为交叉校验:UIBattle 在 == 有键 1/2。
 enum Phase { PHASE_UNKNOWN = 0, PHASE_LOBBY = 1, PHASE_PREPARE = 2, PHASE_BATTLE = 3 };
+// 局内的游戏模式(2026-11-19)：各模式局内界面的 ui_dict 键不同 —— 捉迷藏 UIBattleHideSeek(上机坐实：没有 UIBattle)，
+// 模仿者 UIBattleCopycat / 林中童话 UIBattleWaterFight(按 std_pyc 类名推断，PyScene 键集合变化时会打日志核对)。
+// 模式键优先于 UIBattle(万一同时挂着)。非局内时 MODE_NONE
+enum Mode { MODE_NONE = 0, MODE_CLASSIC = 1, MODE_COPYCAT = 2, MODE_WATERFIGHT = 3, MODE_HIDESEEK = 4 };
+// 各模式局内界面键，下标 = Mode(MODE_NONE 占位)。读交互按钮/校准时按当前模式找界面
+static const char *const BATTLE_UI_KEY[5] = { "", "UIBattle", "UIBattleCopycat", "UIBattleWaterFight", "UIBattleHideSeek" };
 
-inline Phase detect_phase(const char *&reason)
+inline Phase detect_phase(const char *&reason, Mode *mode_out = nullptr, char *keys_out = nullptr, size_t keys_cap = 0)
 {
+    if (mode_out) *mode_out = MODE_NONE;
+    if (keys_out && keys_cap) keys_out[0] = 0;
     // g_ui_mgr 在模块 dict、ui_dict 在 UIManager 实例 dict，两个条目序号进程内稳定、跨对局不变。
     // thread_local 配合 PyScene 单线程调用(见 PyCore 文件头「线程安全」)。find_key 自带校验，缓存错了会重扫。
     static thread_local int64_t hint_uimgr = -1, hint_uidict = -1;
@@ -417,12 +425,26 @@ inline Phase detect_phase(const char *&reason)
     Dict k;
     if (!read_dict(uidict, k)) { reason = T("ui_dict 读取失败", "ui_dict read failed"); return PHASE_UNKNOWN; }
     bool has_room = false, has_hall = false;
+    int battle_mode = MODE_NONE;
+    size_t kl = 0;
     for (int64_t i = 0; i < k.n_entries; i++) {
         uint64_t kp = getPtr64(key_slot(k, i));
         if (!is_obj(kp)) continue;
-        if (str_equals(kp, "UIBattle")) { reason = "UIBattle"; return PHASE_BATTLE; }
+        if (keys_out && keys_cap > kl + 2) {            // 键名清单(只给日志核对用)
+            char nm[48];
+            if (read_str(kp, nm, sizeof(nm))) kl += snprintf(keys_out + kl, keys_cap - kl, "%s%s", kl ? " " : "", nm);
+            if (kl >= keys_cap) kl = keys_cap - 1;
+        }
+        for (int m = MODE_COPYCAT; m <= MODE_HIDESEEK; m++)
+            if (str_equals(kp, BATTLE_UI_KEY[m])) battle_mode = m;
+        if (battle_mode == MODE_NONE && str_equals(kp, "UIBattle")) battle_mode = MODE_CLASSIC;
         else if (str_equals(kp, "UIRoomWait")) has_room = true;
         else if (str_equals(kp, "UIHall")) has_hall = true;
+    }
+    if (battle_mode != MODE_NONE) {
+        if (mode_out) *mode_out = (Mode)battle_mode;
+        reason = BATTLE_UI_KEY[battle_mode];
+        return PHASE_BATTLE;
     }
     if (has_room) { reason = "UIRoomWait"; return PHASE_PREPARE; }
     if (has_hall) { reason = "UIHall"; return PHASE_LOBBY; }
@@ -500,7 +522,9 @@ inline bool read_inter_button(InterButton &out, const char *&why)
     if (id < 0) { why = T("没有 ui_dict", "no ui_dict"); return false; }
     h_uidict = id;
     uint64_t uidict = get_attr(ud, id);
+    // 经典局 UIBattle，捉迷藏 UIBattleHideSeek(它的 OPERATE_MEMBERS 也混入了 UIBattleButton，同样有 cbtn_alpha_st)
     int64_t ib = find_key(uidict, "UIBattle", h_battle);
+    if (ib < 0) ib = find_key(uidict, BATTLE_UI_KEY[MODE_HIDESEEK], -1);
     if (ib < 0) { why = T("没有 UIBattle(不在局内)", "no UIBattle (not in match)"); return false; }
     h_battle = ib;
     uint64_t bd = get_inst_dict(get_attr(uidict, ib));

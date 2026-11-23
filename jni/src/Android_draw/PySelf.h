@@ -1081,7 +1081,7 @@ static void collect_copycat(uint64_t ubt, uint64_t um_for_stage, Snapshot &res)
 //   - unit_mgr 地址变了(换局/回大厅)就整本清空
 // 只在界面上「模仿者模式」打开时记(g_book_enabled)，关掉就清空。
 // 发布方式跟 Snapshot 一样双缓冲，但**不依赖锚点成功** —— 锚点那步失败时簿子照样更新和发布
-// 状态变化打日志 [模仿者] N号 ...(上机核对 _is_dead 等字段名用，pull hack_stdout.log 看)
+// 状态变化打日志 [模仿者] N号 ...(上机核对 _is_dead 等字段名用，pull idv_logs/latest.log 看)
 struct CopycatSeat { bool known; uint64_t body; int identity; bool dead, stealth, soul, changing, boxed; int face_as; };
 struct CopycatBook { CopycatSeat seat[MAX_COPYCAT]; int self_seat; };   // seat[号码-1]；self_seat 从 1 开始，0 = 不知道
 static CopycatBook g_book[2];

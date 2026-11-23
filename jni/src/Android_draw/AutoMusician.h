@@ -238,6 +238,15 @@ static void thread_main()
             usleep(50000);
             continue;
         }
+        {   // 场合：经典局 + 求生者 + 作曲家(pid 114)
+            const GameCtx::Ctx gc = GameCtx::get();
+            if (!(gc.classic() && gc.survivor() && gc.pid == 114)) {
+                snprintf(g_status, sizeof(g_status), "%s", T("不是经典局的作曲家", "not Composer in a classic match"));
+                params_ok = false;
+                usleep(200000);
+                continue;
+            }
+        }
 
         int64_t tms = now_us() / 1000;
         if (!params_ok || tms - params_ms > 500) {
