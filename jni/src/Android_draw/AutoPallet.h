@@ -65,6 +65,7 @@
 #include "PySelf.h"
 #include "GameCtx.h"
 #include "PyPanel.h"
+#include "PyStiff.h"
 #include "TouchHelperA.h"
 
 extern float dist_scale;   // draw_Gui.cpp：1 米 = 11.886 游戏单位
@@ -95,6 +96,10 @@ static float fast_mps = 7.1f;              // 预判速度门槛(米/秒) = 4.71
 static int   lead_ms = 335;
 static float touch_x = 2418.f, touch_y = 1056.f;   // 屏幕像素(横屏方向)，就是游戏里交互(放板)按钮的位置。用户在 3200x1440 上对准的值
 static bool  show_touch_point = false;
+// 僵直补砸(2026-11-24)：监管处于四类僵直(见 PyStiff.h)且在游戏的完整砸中区里时，不立刻砸，
+// 拖到僵直结束前 stiff_lead_ms 以内才砸，把僵直时间用满。小区(原判定区)里的僵直也等(用户定)
+static bool  stiff_on = true;
+static int   stiff_lead_ms = 100;
 static bool  show_range = false;           // 把附近板子的判定矩形画在地上
 static int   hold_ms = 30;                 // 按住时长
 static int   jitter_px = 50;              // 自动点击的位置随机半径(像素)，0 = 不随机。测试点击不随机
@@ -138,6 +143,8 @@ struct RangeRect {
     float a, b;            // 沿朝向半长 / 垂直半宽(已含 0.38)
     float r;               // >0 = 小丑拉锯的圆形判定半径
     bool  candidate;       // 这一轮命中的那块
+    bool  armed;           // 僵直补砸会接管的那块：画成绿色(完整砸中区)，不受「显示判定范围」开关限制
+    float remain_ms;       // armed 时离僵直结束还剩多久，<0 = 还没到最后一段
 };
 static RangeRect g_rects[2][MAX_RECTS];
 static int       g_rect_n[2] = {0, 0};
@@ -239,6 +246,28 @@ static bool hit_test(const float *S, const float *H, const BoardInfo &b, float h
     float perp  = fabsf(b.dir[0] * dy - b.dir[1] * dx);
     if (along > HALF_LEN + MARGIN) return false;
     return perp <= half_wid + MARGIN;
+}
+
+// 游戏自己的完整砸中区 iCommonPanel.is_unit_in_hit_range(USEING)：y = |沿 forward 的分量| < 13-3，x² = 三维距离² - y² < 12²。
+// forward = unit.model 的 world_rotation_matrix.forward = 模型场景对象旋转的 Z 轴行 +0x90/+0x94/+0x98
+// (镜面法向那次跟 Python world_transformation 第 3 行核对过)。各边只收 0.05(约 4 毫米，用户要尽可能少)
+static const float ZONE_Y = 10.0f, ZONE_X = 12.0f, ZONE_MARGIN = 0.05f;
+static bool panel_forward(uint64_t scene, float f[3])          // f = {X, 水平Y, 高度}，已归一化
+{
+    uint64_t coor = scene ? SceneLayout::coor(scene) : 0;
+    float r[3];
+    if (coor < 0x5000000000ULL || coor >= 0x8000000000ULL || !vm_readv(coor + 0x90, r, sizeof(r))) return false;
+    float len = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    if (!std::isfinite(len) || len < 0.01f || fabsf(r[1]) > 0.5f * len) return false;   // 板子立在地上，forward 应当基本水平
+    f[0] = r[0] / len; f[1] = r[2] / len; f[2] = r[1] / len;
+    return true;
+}
+static bool zone_test(const float *H, const float *P, const float f[3])
+{
+    float dx = H[0] - P[0], dy = H[1] - P[1], dz = H[2] - P[2];
+    float y = fabsf(dx * f[0] + dy * f[1] + dz * f[2]);
+    float x2 = dx * dx + dy * dy + dz * dz - y * y;
+    return y < ZONE_Y - ZONE_MARGIN && x2 < (ZONE_X - ZONE_MARGIN) * (ZONE_X - ZONE_MARGIN);
 }
 
 // ---- 监管速度估计(盖板线程独占，每个监管一份：联合狩猎两个监管共用一份会互相清空) ----
@@ -446,7 +475,7 @@ static void thread_main()
 
         // 监管：联合狩猎(2v8)有两个，逐个读坐标、测速，下面对每块板任一监管命中就算
         // 霸体(super_armor)的照样读坐标测速(霸体结束时速度现成)，只是不参与命中：游戏 is_butcher_can_hit 直接不判
-        struct Hunter { float H[3]; float vx, vy, mps; bool pred_on, circle, armor; };
+        struct Hunter { float H[3]; float vx, vy, mps; bool pred_on, circle, armor; PyStiff::Result stiff; };
         PySelf::HunterTarget tgs[PySelf::MAX_HUNTERS];
         uint64_t bodies[PySelf::MAX_HUNTERS];
         int nbody = PySelf::hunter_targets(tgs, PySelf::MAX_HUNTERS);
@@ -457,6 +486,8 @@ static void thread_main()
         bool wheel_form = false;
         for (int i = 0; i < nbody; i++) {
             Hunter &h = hs[nh];
+            h.stiff = {PyStiff::NONE, -1.f, 0, 0};
+            if (enabled && stiff_on) h.stiff = PyStiff::update(tgs[i].inst, t);   // 每轮都跟，才能看到阶段开头
             if (!read_pos(bodies[i], h.H)) continue;
             h.armor = tgs[i].armor;
             // 破轮轮形态不放板：ButcherUnit._recover_broken_wheel 在 broken_wheel 为真时 _change_another_model，
@@ -550,6 +581,10 @@ static void thread_main()
         uint64_t best = 0;
         float best_d = 1e30f;
         bool  best_pred = false;                     // 命中来自预判(监管还没进区)
+        uint64_t sb = 0;                             // 僵直补砸的板(完整砸中区里有僵直监管)
+        float sb_d = 1e30f, sb_remain = -1.f;
+        bool  sb_final = false;                      // 已经是最后一段(能倒数)
+        float sb_f[3] = {0, 0, 0};
         int   armor_h = -1;                          // 有霸体监管站在某块板的判定区里(不放，状态行提示)
         int near_n = 0, standing_n = 0;
         for (int i = 0; i < nb; i++) {
@@ -593,6 +628,29 @@ static void thread_main()
                     if (armor_h < 0 && hit_test(S, hu.H, bi, g_half_wid, hu.circle)) armor_h = h;
                     continue;
                 }
+                if (hu.stiff.kind != PyStiff::NONE) {                // 僵直：动不了，不走立即砸/预判，拖到结束前再砸
+                    const int pi = PyPanel::find(o, bi.pos, how);
+                    float f[3];
+                    if (pi >= 0 && panel_forward(PyPanel::g_list[pi].scene, f)) {
+                        if (zone_test(hu.H, bi.pos, f)) {
+                            float d = hdist(S, bi.pos);
+                            if (d < sb_d) {
+                                sb_d = d; sb = o; sb_final = hu.stiff.kind == PyStiff::FINAL; sb_remain = hu.stiff.remain_ms;
+                                memcpy(sb_f, f, sizeof(f));
+                            }
+                        }
+                        static uint64_t axis_logged[32]; static int axis_n = 0;   // 每块板记一次：原矩形方向与 forward 的夹角余弦(推断应≈0，即 +0xb8 = 板长方向)
+                        bool seen = false;
+                        for (int a = 0; a < axis_n; a++) seen |= axis_logged[a] == o;
+                        if (!seen && axis_n < 32 && bi.dir_ok) {
+                            axis_logged[axis_n++] = o;
+                            printf("[僵直] 板子 0x%llx forward=(%.2f,%.2f) 原方向=(%.2f,%.2f) 余弦=%.2f\n", (unsigned long long)o, f[0], f[1],
+                                   bi.dir[0], bi.dir[1], f[0] * bi.dir[0] + f[1] * bi.dir[1]);
+                        }
+                        continue;
+                    }
+                    // forward 读不到：这块板不做僵直补砸，走原来的逻辑
+                }
                 hit = hit_test(S, hu.H, bi, g_half_wid, hu.circle);
                 if (hit || hit_pred || !hu.pred_on) continue;
                 // 每 5ms 一个预测点，推到 lead_ms 为止(20ms 步长在高速下一步近半个判定区，会跳过边角)；高度沿用当前值
@@ -613,9 +671,23 @@ static void thread_main()
                 r.a = HALF_LEN + MARGIN; r.b = g_half_wid + MARGIN;
                 r.r = any_circle ? CLOWN_RADIUS : 0.f;
                 r.candidate = false;
+                r.armed = false; r.remain_ms = -1.f;
             }
         }
         for (int i = 0; i < g_rect_n[w]; i++) g_rects[w][i].candidate = best != 0 && g_rects[w][i].obj == best;
+        // 另一个监管已经按原逻辑命中时听原逻辑的。绿框只在真会接管时画：按钮是放板、没点过、不在冷却
+        if (best != 0 || !enabled) sb = 0;
+        if (sb && g_btn_st == ALPHA_PUT_PANEL && sb != last_board && !(last_tap_ms && t - last_tap_ms < MIN_TAP_INTERVAL_MS)) {
+            const BoardInfo &bi = infos[sb];
+            RangeRect &r = g_rects[w][g_rect_n[w] < MAX_RECTS ? g_rect_n[w]++ : MAX_RECTS - 1];
+            float hl = sqrtf(sb_f[0] * sb_f[0] + sb_f[1] * sb_f[1]);
+            r.obj = sb;
+            r.cx = bi.pos[0]; r.cy = bi.pos[1]; r.cz = bi.pos[2];
+            r.ux = sb_f[0] / hl; r.uy = sb_f[1] / hl;
+            r.a = ZONE_Y; r.b = ZONE_X; r.r = 0.f;
+            r.candidate = false; r.armed = true;
+            r.remain_ms = sb_final ? (sb_remain > 0.f ? sb_remain : 0.f) : -1.f;
+        }
         g_rect_active.store(w);
 
         // 点完的那块：Python 状态离开 1(IDLE) = 放下了
@@ -643,6 +715,18 @@ static void thread_main()
         }
         if (near_n == 0)       { snprintf(g_status, sizeof(g_status), T("附近没有板子(板子%d)", "no pallet nearby (pallets %d)"), nb); last_board = 0; continue; }
         if (standing_n == 0)   { snprintf(g_status, sizeof(g_status), "%s", T("附近没有立着的板子", "no standing pallet nearby")); }
+
+        bool from_stiff = false;
+        if (best == 0 && sb) {
+            if (!sb_final || sb_remain > (float)stiff_lead_ms) {     // 还早，等
+                last_candidate_ms = t;
+                if (sb_final) snprintf(g_status, sizeof(g_status), T("监管僵直，%.1f 秒后砸", "hunter stiff, tapping in %.1fs"), (sb_remain - stiff_lead_ms) / 1000.f);
+                else          snprintf(g_status, sizeof(g_status), "%s", T("监管僵直，等最后一段", "hunter stiff, waiting for last phase"));
+                continue;
+            }
+            best = sb;
+            from_stiff = true;
+        }
 
         if (best == 0) {
             if (t - last_candidate_ms >= CLEAR_LAST_BOARD_MS) last_board = 0;
@@ -683,7 +767,8 @@ static void thread_main()
         }
         snprintf(g_last_result, sizeof(g_last_result), T("auto %s (%.0f,%.0f) %dms 板子=0x%llx%s%s %.1fm/s", "auto %s (%.0f,%.0f) %dms pallet=0x%llx%s%s %.1fm/s"),
                  Touch::InjectResultText(r), tx, ty, hold, (unsigned long long)best, any_circle ? T(" 圆形", " circle") : "",
-                 best_pred ? T(" 预判", " predicted") : "", hs[nearest].mps);
+                 from_stiff ? T(" 僵直", " stiff") : best_pred ? T(" 预判", " predicted") : "", hs[nearest].mps);
+        if (from_stiff) printf("[僵直] 砸板 预计剩余=%.0fms 提前量=%d\n", sb_remain, stiff_lead_ms);
         printf("[盖板] %s 半宽=%.1f 随机=%d\n", g_last_result, g_half_wid, (int)random_width);
         fflush(stdout);
         if (random_width) g_half_wid = pick_random_half_width(rng);

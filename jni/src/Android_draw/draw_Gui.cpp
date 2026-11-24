@@ -24,6 +24,7 @@
 #include "PyHideSeek.h"
 #include "GameCtx.h"
 #include "WaxAim.h"
+#include "PyStun.h"
 #include <linux/input.h>
 #include <sstream>
 #include <iomanip>
@@ -203,6 +204,7 @@ static bool  fi_hunter_on = true;                                        // 监�
 static float fi_hunter_x  = 0.0f,    fi_hunter_y = 173.0f, fi_hunter_size = 30.0f;
 static bool  fi_civ_on    = true;                                        // 求生者天赋(右上横排，只在我是监管时显示)
 static float fi_civ_x     = 1894.0f, fi_civ_y    = 328.0f, fi_civ_size    = 28.0f, fi_civ_gap = 80.0f;
+static bool  fi_prog_on   = true;                                        // 求生者进度(监管看治疗/自愈/挂椅，求生者只看挂椅)，位置跟求生者天赋共用
 static float fi_cc_x      = 191.0f,  fi_cc_y     = 288.0f, fi_cc_size     = 29.0f;   // 模仿者会议阶段的身份列表(左中)
 static bool  fi_knight_on = true;                                        // 骑士对我的预测(技能/普攻/相持，只在我是监管时显示，见 PyKnight.h)
 static float fi_knight_x  = 0.0f,    fi_knight_y = 851.0f, fi_knight_size = 43.0f;   // 用户 2026-11-15 摆好的位置
@@ -243,7 +245,7 @@ static const CfgItem CFG_ITEMS[] = {
     {"fi_gen_on", CFG_BOOL, &fi_gen_on},     {"fi_gen_x", CFG_FLOAT, &fi_gen_x},     {"fi_gen_y", CFG_FLOAT, &fi_gen_y},     {"fi_gen_size", CFG_FLOAT, &fi_gen_size},
     {"fi_hunter_on", CFG_BOOL, &fi_hunter_on}, {"fi_hunter_x", CFG_FLOAT, &fi_hunter_x}, {"fi_hunter_y", CFG_FLOAT, &fi_hunter_y}, {"fi_hunter_size", CFG_FLOAT, &fi_hunter_size},
     {"fi_civ_on", CFG_BOOL, &fi_civ_on},     {"fi_civ_x", CFG_FLOAT, &fi_civ_x},     {"fi_civ_y", CFG_FLOAT, &fi_civ_y},     {"fi_civ_size", CFG_FLOAT, &fi_civ_size},
-    {"fi_civ_gap", CFG_FLOAT, &fi_civ_gap},
+    {"fi_civ_gap", CFG_FLOAT, &fi_civ_gap},    {"fi_prog_on", CFG_BOOL, &fi_prog_on},
     {"fi_cc_x", CFG_FLOAT, &fi_cc_x},       {"fi_cc_y", CFG_FLOAT, &fi_cc_y},       {"fi_cc_size", CFG_FLOAT, &fi_cc_size},
     {"fi_knight_on", CFG_BOOL, &fi_knight_on}, {"fi_knight_x", CFG_FLOAT, &fi_knight_x}, {"fi_knight_y", CFG_FLOAT, &fi_knight_y}, {"fi_knight_size", CFG_FLOAT, &fi_knight_size},
     {"fi_knight_gap", CFG_FLOAT, &fi_knight_gap},
@@ -262,6 +264,7 @@ static const CfgItem CFG_ITEMS[] = {
     {"pallet_jitter_px", CFG_INT, &AutoPallet::jitter_px},        {"pallet_jitter_ms", CFG_INT, &AutoPallet::jitter_ms},
     {"pallet_predict", CFG_BOOL, &AutoPallet::predict_fast},      {"pallet_predict_mps", CFG_FLOAT, &AutoPallet::fast_mps},
     {"pallet_lead_ms", CFG_INT, &AutoPallet::lead_ms},
+    {"pallet_stiff", CFG_BOOL, &AutoPallet::stiff_on},            {"pallet_stiff_lead", CFG_INT, &AutoPallet::stiff_lead_ms},
     {"pallet_width", CFG_FLOAT, &AutoPallet::width},              {"pallet_random", CFG_BOOL, &AutoPallet::random_width},
     {"pallet_width_lo", CFG_FLOAT, &AutoPallet::width_lo},        {"pallet_width_hi", CFG_FLOAT, &AutoPallet::width_hi},
     // 自动校准
@@ -1566,6 +1569,8 @@ void read_thread(long int PD1,long int PD2,long int PD3)
     WaxAim::start(libbase);
     // 自动盖板：独立线程 10ms 一轮，板子列表由下面的读取循环每轮发布过去
     AutoPallet::start();
+    // 监管眩晕秒数：独立线程 30ms 一轮，我是求生者时才读(见 PyStun.h)
+    PyStun::start();
     // 自动校准：独立线程，开着时 4ms 轮询 UIBattle.inc_flag(见 AutoQte.h)
     AutoQte::start();
     // 作曲家修机节奏：独立线程，开着且在修机时 3ms 轮询两条轨道(见 AutoMusician.h)
@@ -1960,6 +1965,23 @@ static inline ImColor progress_color(float v)
     if (v < 20.0f)  return color_green;
     if (v <= 60.0f) return color_yellow;
     return color_red;
+}
+
+// 密码机/大门进度条，带幻灯师定格(2026-11-24，照游戏观战)：真实进度用 col 画，定格期间累计的那段(freeze)接在后面画白条。
+// freeze < 0(定格中倒退)时把真实进度末尾那段改成白色。显示的百分比用 progress_total()
+static inline float progress_total(float progress, float freeze)
+{
+    float t = progress + freeze;
+    return t < 0.f ? 0.f : (t > 100.f ? 100.f : t);
+}
+static void draw_progress_bar(ImDrawList *dl, float x, float y, float w, float h, float progress, float freeze, ImU32 col)
+{
+    const float p = progress < 0.f ? 0.f : (progress > 100.f ? 100.f : progress);
+    const float t = progress_total(progress, freeze);
+    const float a = fminf(p, t), b = fmaxf(p, t);
+    if (a > 0.f) dl->AddRectFilled({x, y}, {x + w * a / 100.f, y + h}, col);
+    if (b > a)   dl->AddRectFilled({x + w * a / 100.f, y}, {x + w * b / 100.f, y + h}, ImColor(255, 255, 255, 255));
+    dl->AddRect({x, y}, {x + w, y + h}, ImColor(255, 255, 255, 255));
 }
 
 // 人物方框：只画四个边角(每边中间留空)，减少遮挡。参数顺序跟 AddRect 一致方便替换，rounding/flags 不用。
@@ -2784,14 +2806,12 @@ void Draw_Main(ImDrawList *Draw){
             for (int i = 0; i < gn; i++){
                 PyProgress::Entry ge;
                 if (!PyProgress::get_gen_entry(i, ge)) continue;
-                float p = ge.progress;
-                if (p <= 0.05f) continue;                    // 没进度的不显示
-                if (PyProgress::is_decoded(p)) continue;      // 破译满的消失
+                float p = ge.progress, pt = progress_total(p, ge.freeze);
+                if (pt <= 0.05f) continue;                   // 没进度的不显示
+                if (PyProgress::is_decoded(p)) continue;      // 破译满的消失(定格段不算真破译)
                 ImColor c = ge.locked ? ImColor(255,255,255,255) : progress_color(p);   // 被封锁(封禁/蜡像等)画白色
-                float fill = bar_w * (p / 100.0f);
-                if (fill > 0.f) Draw->AddRectFilled({x, y}, {x + fill, y + bar_h}, c);
-                Draw->AddRect({x, y}, {x + bar_w, y + bar_h}, ImColor(255,255,255,255));
-                char pct[16]; snprintf(pct, sizeof(pct), "%.0f%%", p);
+                draw_progress_bar(Draw, x, y, bar_w, bar_h, p, ge.freeze, c);
+                char pct[16]; snprintf(pct, sizeof(pct), "%.0f%%", pt);
                 fi_text(Draw, x + bar_w + gap, y + (bar_h - sz)/2.0f, sz, c, pct);
                 y += line_h;
             }
@@ -2801,10 +2821,8 @@ void Draw_Main(ImDrawList *Draw){
                 PyProgress::DoorEntry d;
                 if (!PyProgress::get_door(i, d)) continue;
                 ImColor c = d.can_open ? progress_color(d.progress) : ImColor(180,180,180,255);
-                float fill = bar_w * (d.progress / 100.0f);
-                if (fill > 0.f) Draw->AddRectFilled({x, y}, {x + fill, y + bar_h}, c);
-                Draw->AddRect({x, y}, {x + bar_w, y + bar_h}, ImColor(255,255,255,255));
-                char lbl[24]; snprintf(lbl, sizeof(lbl), T("门 %.0f%%", "Gate %.0f%%"), d.progress);
+                draw_progress_bar(Draw, x, y, bar_w, bar_h, d.progress, d.freeze, c);
+                char lbl[24]; snprintf(lbl, sizeof(lbl), T("门 %.0f%%", "Gate %.0f%%"), progress_total(d.progress, d.freeze));
                 fi_text(Draw, x + bar_w + gap, y + (bar_h - sz)/2.0f, sz, c, lbl);
                 y += line_h;
             }
@@ -2884,12 +2902,20 @@ void Draw_Main(ImDrawList *Draw){
     static ImColor  fic_col[4];
     static int      fic_n = 0;
     static bool     fic_prev_on = false;
+    static float    fic_colx[4] = {-1.f, -1.f, -1.f, -1.f};   // 本帧各槽天赋文字的 x(固定信息 D 进度按列对齐用)
+    // 各槽最后一次读到的时刻。离场(淘汰/逃脱 → 不在本体集合)超过 FIC_GONE_MS 就不画这一列(用户 11-24)；
+    // 列位置按头像固定，空出来不影响别人。等 2 秒是防本体集合偶尔少一轮时文字闪
+    static int64_t  fic_seen_ms[4] = {0, 0, 0, 0};
+    static bool     fic_dead[4] = {false, false, false, false};   // 挂椅到 100 = 淘汰：不等处决动画播完就隐藏，本局不再出现
+    static const int64_t FIC_GONE_MS = 2000;
+    bool            fic_drawn = false;
     {
         bool on_now = (PySelf::camp() == 1) && PyScene::in_battle();   // 进入局内第一帧清锁存(跨局不串台)
-        if (on_now && !fic_prev_on) { fic_n = 0; for (int k = 0; k < 4; k++) { fic_obj[k] = 0; fic_txt[k][0] = 0; } }
+        if (on_now && !fic_prev_on) { fic_n = 0; for (int k = 0; k < 4; k++) { fic_obj[k] = 0; fic_txt[k][0] = 0; fic_seen_ms[k] = 0; fic_dead[k] = false; } }
         fic_prev_on = on_now;
     }
-    if (fi_civ_on && PyScene::in_battle() && PySelf::camp() == 1 && PySelf::butcher_count() < 2){   // 我是监管才看求生者天赋
+    // 槽位/列位置不管开关都算(固定信息 D 的进度按这些列对齐，关了天赋显示也要对得齐)，只有画字看 fi_civ_on
+    if (PyScene::in_battle() && PySelf::camp() == 1 && PySelf::butcher_count() < 2){   // 我是监管才看求生者天赋
         for (int i = 0; i < data_count; i++){
             if (data[i].camp != 2) continue;
             if (PySelf::body_set_ready() && !PySelf::is_body(data[i].obj)) continue;
@@ -2910,14 +2936,93 @@ void Draw_Main(ImDrawList *Draw){
             int slot = -1;                                  // 找已有槽(按 obj)，没有就开新槽
             for (int k = 0; k < fic_n; k++) if (fic_obj[k] == data[i].obj) { slot = k; break; }
             if (slot < 0 && fic_n < 4) { slot = fic_n++; fic_obj[slot] = data[i].obj; }
-            if (slot >= 0) { snprintf(fic_txt[slot], sizeof(fic_txt[slot]), "%s", gl); fic_col[slot] = c; }
+            if (slot >= 0) { snprintf(fic_txt[slot], sizeof(fic_txt[slot]), "%s", gl); fic_col[slot] = c; fic_seen_ms[slot] = mono_ms(); }
         }
-        // 反向画(求生1 对齐求生1)；死亡的槽位保留文本 -> 不会左移、对齐不乱
-        float sz = fi_civ_size, x = fi_civ_x, y = fi_civ_y;
+        // 列 = 游戏右上角求生者头像的位置(2026-11-24 离线解 battle csb)：p_state 面板按百分比贴在 UI 根节点右上角，
+        // 头像 state_s_1..4 在它里面的本地坐标 x = -69.3/-179.5/-284.4/-395.1(求生1 最右)。设计分辨率 1334×750 等比铺满
+        // (宽屏定高、窄屏定宽) → 缩放 k = min(屏宽/1334, 屏高/750)，根节点右边 = 屏幕右边(这台机全面屏适配=0，见疯眼日志)。
+        // 槽 k ↔ 头像 k(原来"反向画、求生1 对齐求生1"的约定)。文字以头像中心居中；Y/大小仍手调，X/间距不再用
+        // HEAD_DX：头像中心相对 ProjectNode 原点的水平偏移(设计单位)。头像内部 csb 没解，按 11-24 截图实测：
+        // 四列都比原点算出来的偏右 151~153 像素(k=1.706)→ −89 设计单位，间距/高度都对得上
+        static const float HEAD_LX[4] = {-69.296f, -179.506f, -284.368f, -395.064f};
+        static const float HEAD_DX = -89.0f;
+        const float kui = fminf(px * 2.f / 1334.f, py * 2.f / 750.f);
+        float sz = fi_civ_size, y = fi_civ_y;
         for (int k = fic_n - 1; k >= 0; k--){
-            if (!fic_txt[k][0]) continue;
-            fi_text(Draw, x, y, sz, fic_col[k], fic_txt[k]);
-            x += fi_calc(sz, fic_txt[k]).x + fi_civ_gap;
+            fic_colx[k] = -1.f;
+            if (!fic_txt[k][0] || k >= 4) continue;
+            if (mono_ms() - fic_seen_ms[k] > FIC_GONE_MS) continue;     // 离场了：这一列空着(槽位保留，别人不挪)
+            if (!fic_dead[k]) { PySelf::Progress dpg; if (PySelf::progress(fic_obj[k], dpg) && dpg.hook_done) fic_dead[k] = true; }
+            if (fic_dead[k]) continue;
+            const float cx = px * 2.f + (HEAD_LX[k] + HEAD_DX) * kui;
+            if (fi_civ_on) fi_text(Draw, cx - fi_calc(sz, fic_txt[k]).x / 2.f, y, sz, fic_col[k], fic_txt[k]);
+            fic_colx[k] = cx;
+        }
+        fic_drawn = true;
+    }
+
+    // D. 求生者进度(2026-11-24 用户定)：监管视角 治疗/自愈 + 挂椅，画在各人天赋那一列下面(C 没画时自己排一行、带名字)；
+    //    求生者视角只画挂椅，排在同一位置。数据见 PySelf::progress(上机核对过治疗外推；挂椅待核对)
+    if (fi_prog_on && PyScene::in_battle() && (PySelf::camp() == 1 || PySelf::camp() == 2)){
+        const bool hunter = PySelf::camp() == 1;
+        const float sz = fi_civ_size * 0.85f, bar_w = sz * 4.0f, bar_h = sz * 0.45f, gap = sz * 0.3f;
+        // 一个人的进度：每项一行「细条 + 标签」，返回画了几行
+        // centered = true 时 x 是列中心(头像中心)，每行「细条 + 标签」整体居中
+        auto draw_prog = [&](float x0, float y, const char *name, const PySelf::Progress &pg, bool centered) -> int {
+            int lines = 0;
+            for (int item = 0; item < 2; item++){
+                float frac; char lbl[48]; ImColor col; bool half = false;
+                if (item == 0){
+                    if (!pg.hook_on) continue;
+                    frac = pg.hook_elapsed / 100.f;
+                    col = pg.hook_elapsed >= 50.f ? ImColor(255, 70, 50, 255) : ImColor(255, 150, 40, 255);
+                    // 不写「椅/治疗/自愈」(用户 11-24：颜色自己分得清)，只留数字和状态
+                    snprintf(lbl, sizeof(lbl), "%s%.0f%%%s", name, pg.hook_elapsed, pg.hook_frz ? T(" 暂停", " paused") : "");
+                    half = true;
+                } else {
+                    if (!hunter || !pg.cure_on) continue;
+                    frac = pg.cure_max > 0 ? pg.cure_val / pg.cure_max : 0.f;
+                    col = pg.cure_self ? ImColor(150, 255, 150, 255) : ImColor(60, 220, 90, 255);
+                    if (pg.cure_full && pg.cure_max < 99.5f)     // 倒地自愈到上限：起不来，等队友扶(用户要一直显示)
+                        snprintf(lbl, sizeof(lbl), "%s%s", name, T("已满", "capped"));
+                    else if (pg.cure_max < 99.5f) snprintf(lbl, sizeof(lbl), "%s%.0f/%.0f", name, pg.cure_val, pg.cure_max);
+                    else snprintf(lbl, sizeof(lbl), "%s%.0f%%", name, pg.cure_val);
+                }
+                if (frac < 0.f) frac = 0.f;
+                if (frac > 1.f) frac = 1.f;
+                float ly = y + lines * (sz + 6.f), by = ly + (sz - bar_h) / 2.f;
+                const float x = centered ? x0 - (bar_w + gap + fi_calc(sz, lbl).x) / 2.f : x0;
+                Draw->AddRectFilled({x, by}, {x + bar_w, by + bar_h}, ImColor(0, 0, 0, 120));
+                if (frac > 0.f) Draw->AddRectFilled({x, by}, {x + bar_w * frac, by + bar_h}, col);
+                Draw->AddRect({x, by}, {x + bar_w, by + bar_h}, ImColor(255, 255, 255, 200));
+                if (half) Draw->AddLine({x + bar_w * 0.5f, by - 3.f}, {x + bar_w * 0.5f, by + bar_h + 3.f}, ImColor(255, 255, 255, 255), 2.f);
+                fi_text(Draw, x + bar_w + gap, ly, sz, col, lbl);
+                lines++;
+            }
+            return lines;
+        };
+        if (hunter && fic_drawn){
+            // 列模式：天赋那一列正下方，不写名字(上面一行就是他的天赋)。天赋显示关了列位置照样算，进度顶到天赋那一行
+            const float y0 = fi_civ_on ? fi_civ_y + fi_civ_size + 8.f : fi_civ_y;
+            for (int k = 0; k < fic_n; k++){
+                if (fic_colx[k] < 0.f) continue;
+                PySelf::Progress pg;
+                if (PySelf::progress(fic_obj[k], pg)) draw_prog(fic_colx[k], y0, "", pg, true);
+            }
+        } else {
+            // 行模式：从固定信息 C 的位置往右排，每人前面写名字
+            uint64_t bs[32];
+            int bn = PySelf::copy_bodies(bs, 32);
+            float x = fi_civ_x, y = fi_civ_y;
+            for (int u = 0; u < bn; u++){
+                if (PySelf::is_hunter_side(bs[u]) || PySelf::body_is_mirror(bs[u])) continue;
+                PySelf::Progress pg;
+                if (!PySelf::progress(bs[u], pg) || (!hunter && !pg.hook_on)) continue;
+                char name[40] = "";
+                for (int i = 0; i < data_count; i++) if (data[i].obj == bs[u]) { snprintf(name, sizeof(name), "%s ", data[i].str); break; }
+                draw_prog(x, y, name, pg, false);
+                x += bar_w + gap + fi_calc(sz, name).x + fi_calc(sz, T("100% 暂停", "100% paused")).x + fi_civ_gap * 0.5f;
+            }
         }
     }
 
@@ -2925,7 +3030,8 @@ void Draw_Main(ImDrawList *Draw){
     if (!matrix_usable) return;
 
     // ---- 自动盖板判定范围：附近立着的板子，按若辰的矩形(或小丑拉锯时的圆)画在地上，命中的那块标红 ----
-    if (AutoPallet::show_range) {
+    // 僵直补砸会接管的那块(armed)不管开关都画：绿色 = 游戏的完整砸中区，数字 = 还有几秒自动砸。没开开关时数组里只会有 armed 的
+    if (AutoPallet::show_range || AutoPallet::enabled) {
         AutoPallet::RangeRect rects[AutoPallet::MAX_RECTS];
         int nr = AutoPallet::ranges(rects, AutoPallet::MAX_RECTS);
         auto project = [&](float x, float y, float h, ImVec2 &out) -> bool {
@@ -2937,7 +3043,7 @@ void Draw_Main(ImDrawList *Draw){
         };
         for (int i = 0; i < nr; i++) {
             const AutoPallet::RangeRect &r = rects[i];
-            ImColor col = r.candidate ? ImColor(255, 60, 60, 255) : ImColor(255, 220, 0, 220);
+            ImColor col = r.armed ? ImColor(60, 255, 110, 255) : r.candidate ? ImColor(255, 60, 60, 255) : ImColor(255, 220, 0, 220);
             if (r.r > 0) {                                   // 圆形判定：画 24 边形
                 ImVec2 pts[24]; bool ok = true;
                 for (int k = 0; k < 24 && ok; k++) {
@@ -2953,7 +3059,15 @@ void Draw_Main(ImDrawList *Draw){
             ImVec2 pts[4]; bool ok = true;
             for (int k = 0; k < 4 && ok; k++)
                 ok = project(r.cx + cx[k] * r.ux + cy[k] * vx, r.cy + cx[k] * r.uy + cy[k] * vy, r.cz, pts[k]);
-            if (ok) Draw->AddPolyline(pts, 4, col, ImDrawFlags_Closed, 2.5f);
+            if (ok) Draw->AddPolyline(pts, 4, col, ImDrawFlags_Closed, r.armed ? 4.0f : 2.5f);
+            ImVec2 ctr;
+            if (ok && r.armed && r.remain_ms >= 0.f && project(r.cx, r.cy, r.cz, ctr)) {
+                char tx[16];
+                float left = r.remain_ms - AutoPallet::stiff_lead_ms;
+                snprintf(tx, sizeof(tx), "%.1f", left > 0.f ? left / 1000.f : 0.f);
+                auto ts = ImGui::CalcTextSize(tx, 0, 25);
+                Draw->AddText({ctr.x - ts.x / 2.0f, ctr.y - ts.y / 2.0f}, col, tx);
+            }
         }
     }
 
@@ -2984,15 +3098,14 @@ void Draw_Main(ImDrawList *Draw){
 
             int meters = (int)(sqrt(pow(mx - Z.X, 2) + pow(my - Z.Y, 2) + pow(mz - Z.Z, 2)) / dist_scale);
             char label[64];
-            if (door.is_opening)      snprintf(label, sizeof(label), "[%.1f%%]", door.progress);
-            else                snprintf(label, sizeof(label), "[%.1f%%]",  door.progress);   // 不可开时按灰色画，见下
+            const float dpt = progress_total(door.progress, door.freeze);   // 含幻灯师定格段
+            snprintf(label, sizeof(label), "[%.1f%%]", dpt);
 
-            // 有进度就在文字上方画一条，跟密码机那套一致
-            if (door.progress > 0.05f){
+            // 有进度就在文字上方画一条，跟密码机那套一致(定格段白条)
+            if (dpt > 0.05f){
                 const float bar_w = 120.0f, bar_h = 10.0f;
                 float bx = sx - bar_w / 2.0f, by = sy - bar_h - 3.0f;
-                Draw->AddRectFilled({bx, by}, {bx + bar_w * (door.progress / 100.0f), by + bar_h}, progress_color(door.progress));
-                Draw->AddRect({bx, by}, {bx + bar_w, by + bar_h}, ImColor(255,255,255,255));
+                draw_progress_bar(Draw, bx, by, bar_w, bar_h, door.progress, door.freeze, progress_color(door.progress));
             }
             auto ts = ImGui::CalcTextSize(label, 0, 25);
             Draw->AddText({sx - ts.x/2.0f, sy}, door.can_open ? progress_color(door.progress) : ImColor(180,180,180,255), label);
@@ -3032,7 +3145,8 @@ void Draw_Main(ImDrawList *Draw){
             oss << std::fixed << std::setprecision(1) << gdist;
             std::string dist_text = " " + oss.str() + T(" 米", " m");
             char head[24];
-            snprintf(head, sizeof(head), "[%.1f%%]", g.progress);
+            const float gpt = progress_total(g.progress, g.freeze);   // 含幻灯师定格段
+            snprintf(head, sizeof(head), "[%.1f%%]", gpt);
             // 两段分开上色：头用进度色，距离在"我是蜡像师且最大仰角能附着"时变绿(WaxAim.h，替代原来 61~63 米)
             auto hs = ImGui::CalcTextSize(head, 0, 25);
             auto ds = ImGui::CalcTextSize(dist_text.c_str(), 0, 25);
@@ -3043,11 +3157,10 @@ void Draw_Main(ImDrawList *Draw){
                 WaxAim::gen_green(g.scene_obj) ? color_green : ImColor(255, 255, 255, 255),
                 dist_text.c_str());
             // 进度条画在文字上方；进度为 0 时没有意义，不画
-            if (g.progress > 0.05f){
+            if (gpt > 0.05f){
                 const float bar_w = 120.0f, bar_h = 10.0f;
                 float bx = sx - bar_w / 2.0f, by = sy - bar_h - 3.0f;
-                Draw->AddRectFilled({bx, by}, {bx + bar_w * (g.progress / 100.0f), by + bar_h}, gc);
-                Draw->AddRect({bx, by}, {bx + bar_w, by + bar_h}, ImColor(255,255,255,255));
+                draw_progress_bar(Draw, bx, by, bar_w, bar_h, g.progress, g.freeze, gc);
             }
         }
     }
@@ -3655,6 +3768,20 @@ void Draw_Main(ImDrawList *Draw){
                 // 没有自身锚点时 Z 不可信，不做这层过滤。
                 bool too_close = (self_obj != 0) && dist < 1.0f;
 
+                // 监管眩晕秒数：紧贴名字上方，跟名字同字号，跟着方框走(贴身 1 米内也照画)
+                {
+                    float sec = 0.f;
+                    if (PyStun::remain(data[i].obj, sec)) {
+                        float bx1 = X1, by1 = Y1, bx2 = X1 + W, by2 = Y2;
+                        bone_box_get(data[i].obj, bx1, by1, bx2, by2);
+                        const float fs = ImGui::GetFontSize() * 0.9f;
+                        char tx[16];
+                        snprintf(tx, sizeof(tx), "%.1f", sec);
+                        ImVec2 ts = fi_calc(fs, tx);
+                        fi_text(Draw, (bx1 + bx2) / 2 - ts.x / 2, by1 - fs * 2 - 14.0f, fs, ImColor(255, 220, 0, 255), tx);
+                    }
+                }
+
                 if (!too_close && (data[i].camp==1||data[i].camp==2)){
                     if (g_diag_box_n < 64) g_diag_box[g_diag_box_n++] = data[i].obj;   // 【临时诊断】
                     // 本帧画了骨骼就用骨骼包围盒当方框(名字/距离/天赋/射线都跟着它走)，没骨骼才用上面写死高度那套
@@ -3786,7 +3913,7 @@ void Draw_Main(ImDrawList *Draw){
 	    if (mirror&&queen_on) draw_mirror_image(i);   // 红夫人镜像(见循环前的 draw_mirror_image)
     }
 
-    // ---- 疯眼控制台第一层地图：求生者画成绿点+名字，自己画黄圈(对照游戏 ico_self，它的锚点在图标底边中点) ----
+    // ---- 疯眼控制台第一层地图：求生者画成红点+名字，自己画黄圈(对照游戏 ico_self，它的锚点在图标底边中点) ----
     {
         static bool mad_logged = false;
         if (mad_on && mad_ms.dw > 0) {
@@ -3796,7 +3923,7 @@ void Draw_Main(ImDrawList *Draw){
             for (int k = 0; k < mad_n; k++) {
                 PyMadEye::to_screen(mad_ms, mad_dots[k].x, mad_dots[k].z, W, H, sx, sy);
                 Draw->AddCircleFilled({sx, sy}, 9.0f, ImColor(0, 0, 0, 200));
-                Draw->AddCircleFilled({sx, sy}, 7.0f, color_green);
+                Draw->AddCircleFilled({sx, sy}, 7.0f, ImColor(255, 50, 50, 255));   // 用户 11-24 要红点
                 fi_text(Draw, sx + 11.0f, sy - fs * 0.5f, fs, ImColor(255, 255, 255, 255), mad_dots[k].name);
             }
             float ssx = 0, ssy = 0;
@@ -4554,6 +4681,8 @@ void Layout_tick_UI(bool *main_thread_flag) {
                 ImGui::Checkbox(T("求生者天赋##fi_civ", "Survivor talents##fi_civ"), &fi_civ_on);
                 ImGui::TableNextColumn();
                 ImGui::Checkbox(T("骑士预测##fi_knight", "Knight prediction##fi_knight"), &fi_knight_on);
+                ImGui::TableNextColumn();
+                ImGui::Checkbox(T("治疗/挂椅进度##fi_prog", "Heal/chair progress##fi_prog"), &fi_prog_on);
                 ImGui::EndTable();
             }
             settings_button("fixed", "位置/大小设置", "Position/size", false);
@@ -4588,7 +4717,7 @@ void Layout_tick_UI(bool *main_thread_flag) {
             ImGui::TreePop();
             }
 
-            // 疯眼：控制台第一层地图上画求生者(绿点+名字)，黄圈是自己(用来对照游戏的自己图标)
+            // 疯眼：控制台第一层地图上画求生者(红点+名字)，黄圈是自己(用来对照游戏的自己图标)
             if (sub_fold("疯眼", "Mad Eyes", "sf_madeye", PyMadEye::enabled,
                          PyMadEye::enabled && battle && my_camp == 1 && my_pid == 80, true)) {
             ImGui::Checkbox(T("控制台地图显示求生者##madeye", "Survivors on console map##madeye"), &PyMadEye::enabled);
@@ -4725,6 +4854,12 @@ void Layout_tick_UI(bool *main_thread_flag) {
                 ImGui::SliderFloat(T("预判速度门槛(m/s)##pallet_pv", "Predict speed (m/s)##pallet_pv"), &AutoPallet::fast_mps, 4.0f, 10.0f, "%.1f");
                 ImGui::SliderInt(T("提前量(ms)##pallet_lead", "Lead (ms)##pallet_lead"), &AutoPallet::lead_ms, 40, 800);
             }
+
+            ImGui::Checkbox(T("僵直补砸##pallet_stiff", "Wait out hunter recovery##pallet_stiff"), &AutoPallet::stiff_on);
+            help_marker("监管在空刀后摇/擦刀/眩晕/小丑冲刺收尾时，只要在完整砸中区里就拖到僵直快结束才砸。会接管时板子框变绿并倒计时",
+                        "While the hunter is in miss/wipe recovery, stunned or ending a rocket dash inside the full hit zone, tap right before it ends. The frame turns green with a countdown");
+            if (AutoPallet::stiff_on)
+                ImGui::SliderInt(T("结束前(ms)##pallet_stiff_lead", "Before end (ms)##pallet_stiff_lead"), &AutoPallet::stiff_lead_ms, 50, 400);
 
             // 监管当前速度(按坐标实测，300ms 平滑)：联合狩猎每个监管一行
             {

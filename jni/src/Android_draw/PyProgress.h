@@ -80,8 +80,11 @@ static const int GENERATOR_UNIT_TYPE = 3;
 static const int MAX_DOORS = 4;
 static const int DOOR_UNIT_TYPE = 6;
 
-struct Entry { uint64_t scene_obj; float x, y, z; float progress; bool locked; };
-struct DoorEntry { uint64_t scene_obj; float progress; bool can_open, has_open, is_opening; };
+// freeze = 幻灯师定格期间累计的进度(2026-11-24 反编译 iCommonGenerator.process_tick / DoorUnit.tick)：
+//   定格中 fix_process/hack_process 停在定格那一刻(真实进度)，期间修/开的进度另记在 fix_freeze_process/hack_freeze_process，
+//   游戏观战把这段画成白条，百分比 = 两者之和(封顶 100)。没在定格 = 0
+struct Entry { uint64_t scene_obj; float x, y, z; float progress; bool locked; float freeze; };
+struct DoorEntry { uint64_t scene_obj; float progress; bool can_open, has_open, is_opening; float freeze; };
 
 // 红夫人镜面：units_by_type[246] = MaryMirrorUnit，一局 0/1 个。
 // 2026-10-18 probe2 实测：position(镜面上一点) 与 direction(单位法向) 都是 `vector` 类型、同一布局
@@ -127,6 +130,21 @@ static char g_status[96] = "";   // 空 = 未启动，见 status_text()
 using PyCore::is_obj; using PyCore::str_equals; using PyCore::Dict; using PyCore::read_dict;
 using PyCore::key_slot; using PyCore::value_slot; using PyCore::find_key; using PyCore::get_attr;
 using PyCore::resolve_index; using PyCore::get_type_list; using PyCore::read_bool; using PyCore::read_list;
+
+// 定格进度(见 Entry 注释)：is_freezing 读得到且为假 → 0；读不到就看定格值本身(非 0 即在定格)。序号缓存密码机/大门分开
+static int64_t g_i_gisf = -1, g_i_gfrz = -1, g_i_disf = -1, g_i_dfrz = -1;
+static float read_freeze(uint64_t d, const Dict &dk, int64_t &i_isf, int64_t &i_frz, const char *frz_name)
+{
+    i_isf = resolve_index(d, dk, i_isf, "is_freezing");
+    if (i_isf >= 0) {
+        uint64_t v = getPtr64(value_slot(dk, i_isf));
+        if (v == PyRoot::g_false) return 0.f;
+    }
+    i_frz = resolve_index(d, dk, i_frz, frz_name);
+    float f = 0.f;
+    if (i_frz < 0 || !PyCore::read_number(value_slot(dk, i_frz), f, -100.5, 100.5)) return 0.f;
+    return fabsf(f) < 0.01f ? 0.f : f;
+}
 
 // 进度是 0~100 的百分比。**这道值域闸是挡住垃圾值的主力**，垃圾里出现过 0.16 这种看着合理的，
 // 只靠指针稳定挡不住。冷却是 0~600 秒级，两者不能混用，所以值域留在各模块自己手里
@@ -249,6 +267,7 @@ static void collect_doors(uint64_t ubt, int write_idx)
         g_door_buf[write_idx][count].can_open     = can_open;
         g_door_buf[write_idx][count].has_open     = has_open;
         g_door_buf[write_idx][count].is_opening   = opening;
+        g_door_buf[write_idx][count].freeze       = read_freeze(d, dk, g_i_disf, g_i_dfrz, "hack_freeze_process");
         count++;
     }
     g_door_count[write_idx] = count;
@@ -394,6 +413,7 @@ static bool try_refresh()
         g_buf[write_idx][count].y = xyz[2];
         g_buf[write_idx][count].progress = progress;
         g_buf[write_idx][count].locked = read_gen_locked(d, dk);
+        g_buf[write_idx][count].freeze = read_freeze(d, dk, g_i_gisf, g_i_gfrz, "fix_freeze_process");
         count++;
     }
 

@@ -152,6 +152,7 @@ struct Snapshot {
     uint64_t hunters[MAX_HUNTERS];
     bool     hunter_in_photo[MAX_HUNTERS]; // 与 hunters[] 对齐：在不在约瑟夫镜世界(uid ∈ PhotoUnit._players)
     bool     hunter_armor[MAX_HUNTERS];    // 与 hunters[] 对齐：super_armor(霸体，游戏 is_butcher_can_hit 直接不判)
+    uint64_t hunter_inst[MAX_HUNTERS];     // 与 hunters[] 对齐：Python unit 实例(PyStiff 读状态机用)
     int      hunter_count;
     // 显示用的监管本体：[1] 里全部非巡视者非镜像(含女巫本体，不含信徒)。联合狩猎 2 个(2026-10-25)。
     // 固定信息/骨骼颜色/预知按它画；hunter_body 是其中第一个
@@ -196,7 +197,8 @@ static int64_t   g_i_model = -1, g_i_another = -1, g_i_utype = -1, g_i_uid = -1;
 // 分开存之后每个类只在第一次出现时扫一次。缓存从不被直接信任：resolve_index() 每次都按名字核对，
 // 核对不上就重扫，所以最坏情况就是退回共用缓存那种多扫几遍，不会读错属性。
 // 表满了(类比这个多)就退回共用的 g_i_*。model / is_civilian_puppet 同理，一起按类存。
-struct ClassIndexCache { uint64_t type; int64_t i_another; int64_t i_model; int64_t i_cpuppet; int64_t i_catch; bool is_puppet; bool is_chxy; };
+struct ClassIndexCache { uint64_t type; int64_t i_another; int64_t i_model; int64_t i_cpuppet; int64_t i_catch; bool is_puppet; bool is_chxy;
+                         int64_t i_pg[7]; };   // 进度(见 prog_collect)：cured_info / hook_uid / hook_value / hook_speed / is_freezing / now / uid
 static const int MAX_CLASSES = 8;
 static ClassIndexCache g_class_cache[MAX_CLASSES];
 static int     g_class_cache_count = 0;
@@ -417,12 +419,13 @@ static inline void add_body(Snapshot &res, uint64_t sp, bool mirror, bool in_pho
     }
 }
 
-static inline void add_hunter(Snapshot &res, uint64_t sp, bool in_photo, bool armor)
+static inline void add_hunter(Snapshot &res, uint64_t sp, bool in_photo, bool armor, uint64_t inst)
 {
     for (int j = 0; j < res.hunter_count; j++) if (res.hunters[j] == sp) return;
     if (res.hunter_count < MAX_HUNTERS) {
         res.hunter_in_photo[res.hunter_count] = in_photo;
         res.hunter_armor[res.hunter_count] = armor;
+        res.hunter_inst[res.hunter_count] = inst;
         res.hunters[res.hunter_count++] = sp;
     }
 }
@@ -526,6 +529,176 @@ static inline int bs_type_idx(int type)
     return 0;
 }
 
+// ---- 【临时诊断】求生者进度字段(2026-11-24，静态先验见 skill ruochen-teardown.md 第三节①) ----
+// 做"治疗/自愈、挂椅、挣扎进度"之前先上机看值：每秒一轮，只打正在发生的人
+//   治疗/自愈 unit.debug_record_cured_info = (game_time, curer_uids, 进度, 速度, 上限)：CURED_UPDATE 对每个单位都先记这个(再过滤)
+//   挂椅     unit.hook_uid 有值时，unit.fake_state_life_bar_ui_value(头像生命条每 tick 写回)
+//   挣扎     被扛(b_catch)时 iLogicCivilian 的 struggle_from_butcher_value/_start_time/_input_speed/_last_speed(客户端更不更新未知)
+//   now      unit.now(外推用的当前时间，跟记录时间戳同钟——9-24 注入实测)
+static std::atomic<bool> g_pg_round{false};
+static int64_t g_pg_last_ms = 0;
+static int     g_pg_left = 400;
+static int64_t g_pg_i[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+static const char *const PG_ATTR[10] = {"debug_record_cured_info", "hook_uid", "hook_value",
+    "struggle_from_butcher_value", "struggle_from_butcher_start_time", "struggle_from_butcher_input_speed",
+    "struggle_from_butcher_last_speed", "now", "uid", "hook_speed"};
+static void pg_diag(uint64_t d, const Dict &dk, uint64_t body, bool carried)
+{
+    if (g_pg_left <= 0) return;
+    auto slot = [&](int a) -> uint64_t {
+        g_pg_i[a] = resolve_index(d, dk, g_pg_i[a], PG_ATTR[a]);
+        return g_pg_i[a] >= 0 ? value_slot(dk, g_pg_i[a]) : 0;
+    };
+    auto num = [&](uint64_t s, float &v) { return s && PyCore::read_number(s, v, -1e7, 1e7); };
+    char buf[512]; int k = 0;
+    float now = -1; num(slot(7), now);
+    int64_t uid = 0; read_int(getPtr64(slot(8)), uid);
+    // 治疗/自愈：元组 +0x10 = 长度，+0x18 起是元素槽
+    bool active = false;
+    uint64_t tp = getPtr64(slot(0));
+    int64_t tn = 0;
+    if (is_obj(tp) && vm_readv(tp + 0x10, &tn, 8) && tn == 5) {
+        float t = -1, pr = -1, sp = -1, mx = -1;
+        num(tp + 0x18, t); num(tp + 0x28, pr); num(tp + 0x30, sp); num(tp + 0x38, mx);
+        int64_t cn = 0; uint64_t ci = 0; bool self_in = false;
+        if (read_list(getPtr64(tp + 0x20), cn, ci))
+            for (int64_t j = 0; j < cn && j < 4; j++) { int64_t u = 0; if (read_int(getPtr64(ci + j * 8), u) && u == uid) self_in = true; }
+        if (cn > 0 || (sp > 0.01f && pr < mx - 0.2f)) {      // 治疗者为空但速度 > 0 = 天赋自动治疗(核对用)
+            active = true;
+            k += snprintf(buf + k, sizeof(buf) - k, " 治疗[t=%.2f 治疗者%lld个%s 进度=%.2f 速度=%.2f 上限=%.1f 外推=%.2f]", t, (long long)cn,
+                          self_in ? "(含自己=自愈)" : "", pr, sp, mx, now >= 0 ? pr + sp * (now - t) : -1.0f);
+        }
+    }
+    int64_t hook = 0;
+    if (read_int(getPtr64(slot(1)), hook) && hook > 0) {
+        float f = -999, s = -999; num(slot(2), f); num(slot(9), s);
+        active = true;
+        k += snprintf(buf + k, sizeof(buf) - k, " 挂椅[hook_uid=%lld 剩余=%.2f 速度=%.3f]", (long long)hook, f, s);
+    }
+    if (carried) {
+        float v = -1, st = -1, is = -1, ls = -1;
+        num(slot(3), v); num(slot(4), st); num(slot(5), is); num(slot(6), ls);
+        active = true;
+        k += snprintf(buf + k, sizeof(buf) - k, " 挣扎[值=%.2f 开始=%.2f 输入速度=%.2f 上次速度=%.2f]", v, st, is, ls);
+    }
+    if (!active) return;
+    g_pg_left--;
+    printf("[进度诊断] 本体0x%llx uid=%lld now=%.2f%s\n", (unsigned long long)body, (long long)uid, now, buf);
+    fflush(stdout);
+}
+
+// ---- 求生者进度：治疗/自愈、挂椅(2026-11-24，上机 [进度诊断] 核对过治疗外推；静态见 skill ruochen-teardown.md 第三节①) ----
+// 治疗/自愈：unit.debug_record_cured_info = (game_time, curer_uids, 进度, 速度, 上限)。CURED_UPDATE 对每个单位都先记它再过滤，
+//            所以监管也拿得到所有人的。进行中 = curer_uids 非空；含自己 uid = 自愈。显示 = min(进度 + 速度×(now−时间戳), 上限)
+// 挂椅：hook_uid 有值 = 在椅子上。civilian.hook_value = 剩余(100 刚挂上，0 淘汰，50 = 半程线)、hook_speed = 每秒减少、
+//       is_freezing = 暂停(有人在救等)。客户端不存同步时刻 → 我们在 (值,速度,暂停) 变化时记下当时的 game time 再外推。
+//       叠加层中途启动时第一次看到的时刻不准，下一次同步(被救/暂停)后就准。
+// 时间基准：unit.now(跟记录时间戳同钟)，读到时连同 mono 时刻发布，绘制侧按 mono 差补到当前帧。
+// 每 100ms 收一轮(绘制侧外推，不用每 16ms 读)，自己一份双缓冲，不进 Snapshot
+struct ProgEntry {
+    uint64_t body;
+    bool  cure_on, cure_self; float cure_t, cure_pr, cure_sp, cure_max;
+    bool  hook_on, hook_frz;  float hook_val, hook_sp, hook_t;
+    bool  cure_auto;          // 天赋自动治疗(没人在治、速度 > 0)：到满就不显示
+};
+static const int MAX_PROG = 8;
+static ProgEntry g_prog_work[MAX_PROG];
+static int       g_prog_work_n = 0;
+static ProgEntry g_prog_pub[2][MAX_PROG];
+static int       g_prog_pub_n[2] = {0, 0};
+static double    g_prog_now_pub[2] = {-1, -1};
+static int64_t   g_prog_ms_pub[2] = {0, 0};
+static std::atomic<int> g_prog_active{0};
+static double    g_prog_now_work = -1;
+static std::atomic<bool> g_prog_round{false};
+static int64_t   g_prog_last_ms = 0;
+static int64_t   g_pgs_shared[7] = {-1, -1, -1, -1, -1, -1, -1};
+struct HookTrack { uint64_t body; float val, sp; bool frz; float t; };
+static HookTrack g_hook_trk[MAX_PROG];
+static int       g_hook_trk_n = 0;
+struct HookLast { uint64_t body; float t; };       // 每人最后一次见到在椅子上的 game time(挡上椅前的旧"自愈已满"记录)
+static HookLast  g_hook_last[MAX_PROG];
+static int       g_hook_last_n = 0;
+static const char *const PROG_ATTR[7] = {"debug_record_cured_info", "hook_uid", "hook_value", "hook_speed", "is_freezing", "now", "uid"};
+
+static void prog_collect(uint64_t d, const Dict &dk, uint64_t body, int64_t *ix, bool carried)
+{
+    auto slot = [&](int a) -> uint64_t {
+        ix[a] = resolve_index(d, dk, ix[a], PROG_ATTR[a]);
+        return ix[a] >= 0 ? value_slot(dk, ix[a]) : 0;
+    };
+    auto num = [&](uint64_t s, float &v, double lo, double hi) { return s && PyCore::read_number(s, v, lo, hi); };
+    ProgEntry e; memset(&e, 0, sizeof(e));
+    e.body = body;
+    float now = -1;
+    if (num(slot(5), now, 0, 1e7)) g_prog_now_work = now;
+    else now = (float)g_prog_now_work;
+    int64_t uid = 0; read_int(getPtr64(slot(6)), uid);
+    // 治疗/自愈：元组 +0x10 长度，+0x18 起元素槽
+    uint64_t tp = getPtr64(slot(0));
+    int64_t tn = 0;
+    if (is_obj(tp) && vm_readv(tp + 0x10, &tn, 8) && tn == 5) {
+        int64_t cn = 0; uint64_t ci = 0;
+        if (read_list(getPtr64(tp + 0x20), cn, ci)
+            && num(tp + 0x18, e.cure_t, 0, 1e7) && num(tp + 0x28, e.cure_pr, -1, 101) && num(tp + 0x30, e.cure_sp, -1000, 1000)
+            && num(tp + 0x38, e.cure_max, 1, 101)) {
+            for (int64_t j = 0; j < cn && j < 4; j++) { int64_t u = 0; if (read_int(getPtr64(ci + j * 8), u) && u == uid) e.cure_self = true; }
+            // 进行中 = 治疗者非空；另外倒地自愈卡在上限(上限 < 100、进度到顶)时治疗者可能已清空，也照样显示(用户要一直看到"已满")。
+            // 被扛/挂椅时旧记录不显示(这时看挂椅)；被扶起时 complete_cured 会发一条清零记录，自然消失
+            const bool capped = e.cure_max < 99.5f && e.cure_pr >= e.cure_max - 0.5f;
+            // 天赋自动治疗(iLogicCivilian.tick_about_auto_cure：受伤且有 auto_cure 时服务器自己 start_cured_timer，没有治疗者)：
+            // 记录里治疗者为空但速度 > 0。队友中断治疗时(break_cured)若没有自动治疗，速度会变 0，不会误判
+            const bool autoc = cn == 0 && e.cure_sp > 0.01f && e.cure_pr < e.cure_max - 0.2f;
+            if ((cn > 0 || capped || autoc) && !carried) {
+                e.cure_on = true;
+                if (capped) { e.cure_sp = 0; e.cure_self = true; }
+                else if (autoc) e.cure_auto = true;
+            }
+        }
+    }
+    // 挂椅
+    int64_t hook = 0;
+    if (read_int(getPtr64(slot(1)), hook) && hook > 0 && num(slot(2), e.hook_val, -1, 101)) {
+        if (!num(slot(3), e.hook_sp, -1000, 1000)) e.hook_sp = 0;
+        uint64_t fs = slot(4);
+        e.hook_frz = fs && getPtr64(fs) == PyRoot::g_true;
+        e.hook_on = true;
+        HookTrack *tr = nullptr;
+        for (int i = 0; i < g_hook_trk_n; i++) if (g_hook_trk[i].body == body) { tr = &g_hook_trk[i]; break; }
+        if (!tr && g_hook_trk_n < MAX_PROG) { tr = &g_hook_trk[g_hook_trk_n++]; tr->body = body; tr->val = -999; }
+        if (tr) {
+            if (tr->val != e.hook_val || tr->sp != e.hook_sp || tr->frz != e.hook_frz) {
+                tr->val = e.hook_val; tr->sp = e.hook_sp; tr->frz = e.hook_frz; tr->t = now;
+            }
+            e.hook_t = tr->t;
+        } else e.hook_t = now;
+    } else {
+        for (int i = 0; i < g_hook_trk_n; i++)
+            if (g_hook_trk[i].body == body) { g_hook_trk[i] = g_hook_trk[--g_hook_trk_n]; break; }
+    }
+    // 挂椅时不显示治疗；"自愈已满"那条记录如果比最后一次见到他在椅子上还早，就是上椅前的旧记录(被挂/淘汰后)，不显示
+    {
+        int hi = -1;
+        for (int i = 0; i < g_hook_last_n; i++) if (g_hook_last[i].body == body) { hi = i; break; }
+        if (e.hook_on) {
+            if (hi < 0 && g_hook_last_n < MAX_PROG) { hi = g_hook_last_n++; g_hook_last[hi].body = body; }
+            if (hi >= 0) g_hook_last[hi].t = now;
+            e.cure_on = false;
+        } else if (e.cure_on && e.cure_sp == 0 && hi >= 0 && e.cure_t <= g_hook_last[hi].t) e.cure_on = false;
+    }
+    if ((e.cure_on || e.hook_on) && g_prog_work_n < MAX_PROG) g_prog_work[g_prog_work_n++] = e;
+}
+
+static void prog_publish(int64_t mono)
+{
+    int w = 1 - g_prog_active.load();
+    memcpy(g_prog_pub[w], g_prog_work, g_prog_work_n * sizeof(ProgEntry));
+    g_prog_pub_n[w] = g_prog_work_n;
+    g_prog_now_pub[w] = g_prog_now_work;
+    g_prog_ms_pub[w] = mono;
+    g_prog_active = w;
+}
+
 // 扫一类单位：
 //   another_model -> 废弃模型黑名单
 //   model         -> 本体集合(幻灯师分身 is_civilian_puppet==True 不收)
@@ -556,6 +729,7 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
                 slot = &g_class_cache[g_class_cache_count++];
                 slot->type = cls;
                 slot->i_another = slot->i_model = slot->i_cpuppet = slot->i_catch = -1;
+                for (int a = 0; a < 7; a++) slot->i_pg[a] = -1;
                 slot->is_puppet = class_name_has_puppet(cls);    // 类名一个类只读一次
                 slot->is_chxy = class_name_has_chxy(cls);
             }
@@ -627,7 +801,7 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
                 if (res.yidhra_op_count < MAX_HUNTERS) res.yidhra_ops[res.yidhra_op_count++] = op;
                 if (res.uid != 0 && op == res.uid) res.self_butcher = body;   // 我是这个女巫(正在操控我的锚点)
             } else if (!is_chxy) {                              // 怒火分身不当盖板目标，见 class_name_has_chxy
-                add_hunter(res, body, unit_in_photo, read_armor(d, dk, g_i_armor));
+                add_hunter(res, body, unit_in_photo, read_armor(d, dk, g_i_armor), inst);
             }
         }
         // 梦之信徒：活着的游戏都能砸，但只收正在被操控的那个(追人的就是它)。[236] 在 [1] 之后扫，op 已就绪
@@ -636,7 +810,7 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
             int64_t uid = 0;
             if (g_i_puppet_uid >= 0 && read_int(getPtr64(value_slot(dk, g_i_puppet_uid)), uid))
                 for (int p = 0; p < res.yidhra_op_count; p++)
-                    if (res.yidhra_ops[p] == uid) { add_hunter(res, body, unit_in_photo, read_armor(d, dk, g_i_puppet_armor)); break; }
+                    if (res.yidhra_ops[p] == uid) { add_hunter(res, body, unit_in_photo, read_armor(d, dk, g_i_puppet_armor), inst); break; }
         }
 
         // 求生者被监管扛在气球上：b_catch==True(实测 = 监管 carry_uid 指向的那个人)。
@@ -644,8 +818,10 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
         if (type == 2) {
             int64_t &i_catch = slot ? slot->i_catch : g_i_catch;
             i_catch = resolve_index(d, dk, i_catch, "b_catch");
-            if (i_catch >= 0 && getPtr64(value_slot(dk, i_catch)) == PyRoot::g_true)
-                add_unique(res.carried, res.carried_count, MAX_CARRIED, body);
+            const bool carried = i_catch >= 0 && getPtr64(value_slot(dk, i_catch)) == PyRoot::g_true;
+            if (carried) add_unique(res.carried, res.carried_count, MAX_CARRIED, body);
+            if (g_pg_round.load(std::memory_order_relaxed) && !is_mirror) pg_diag(d, dk, body, carried);
+            if (g_prog_round.load(std::memory_order_relaxed) && !is_mirror) prog_collect(d, dk, body, slot ? slot->i_pg : g_pgs_shared, carried);
         }
     }
 }
@@ -1589,9 +1765,22 @@ static bool try_refresh()
     memset(g_bs_slot_fail, 0, sizeof(g_bs_slot_fail));
     Dict ubt_k;
     const bool ok_ubt = is_obj(ubt) && read_dict(ubt, ubt_k);
+    {                                                   // 【临时诊断】进度字段，每秒一轮，见 pg_diag
+        const int64_t t = now_ms();
+        const bool r = !g_in_lobby && t - g_pg_last_ms >= 1000;
+        if (r) g_pg_last_ms = t;
+        g_pg_round = r;
+        const bool pr = t - g_prog_last_ms >= 100;     // 进度：100ms 一轮，见 prog_collect
+        if (pr) { g_prog_last_ms = t; g_prog_work_n = 0; }
+        g_prog_round = pr;
+    }
     if (is_obj(ubt))
         for (int i = 0; i < UNIT_TYPE_COUNT; i++) collect_units(ubt, UNIT_TYPES[i], res);
     if (!g_in_lobby) bs_compare(res, um, ok_ubt, now_ms());
+    if (g_prog_round.load() && (ok_ubt || g_in_lobby)) {    // 局外发布空表；units_by_type 读不到这轮不发布(沿用上一轮)
+        if (g_in_lobby) { g_prog_work_n = 0; g_hook_trk_n = 0; g_hook_last_n = 0; }
+        prog_publish(now_ms());
+    }
     if (truth_round && g_truth_work_n > 0) {           // 收到了才发布；一个没收到就留着 want，下一轮再试
         std::lock_guard<std::mutex> lk(g_truth_mu);
         memcpy(g_truth, g_truth_work, g_truth_work_n * sizeof(BodyTruth));
@@ -1668,6 +1857,42 @@ static void start(uintptr_t libbase)
 }
 
 // ---------------- 给绘制侧用的只读接口 ----------------
+
+// 求生者进度(见 prog_collect)，按当前帧外推好。cure_val/cure_max 原值(上限站立 100、倒地自愈另有上限)；
+// hook_elapsed = 挂椅已过的比例 0~100(= 100 − 剩余，50 = 半程线)。发布超过 1.5 秒没更新 = 读线程断了，不给
+// hook_done = 挂椅已到 100(淘汰，处决动画还在播)：进度条不画，固定信息据此提前隐藏这个人
+struct Progress { bool cure_on, cure_self, cure_full, hook_on, hook_frz, hook_done; float cure_val, cure_max, hook_elapsed; };
+static bool progress(uint64_t body, Progress &out)
+{
+    const int a = g_prog_active.load();
+    const int64_t ms = now_ms();
+    if (g_prog_now_pub[a] < 0 || ms - g_prog_ms_pub[a] > 1500) return false;
+    const double gnow = g_prog_now_pub[a] + (ms - g_prog_ms_pub[a]) / 1000.0;
+    for (int i = 0; i < g_prog_pub_n[a]; i++) {
+        const ProgEntry &e = g_prog_pub[a][i];
+        if (e.body != body) continue;
+        memset(&out, 0, sizeof(out));
+        if (e.cure_on) {
+            // 到上限不隐藏(用户 11-24)：倒地自愈到上限起不来要等队友，正是要看的；站立治疗到 100 后记录会清掉治疗者，自然消失
+            float v = e.cure_pr + e.cure_sp * (float)(gnow - e.cure_t);
+            if (v < 0) v = 0;
+            if (v > e.cure_max) v = e.cure_max;
+            if (!(e.cure_auto && v >= e.cure_max - 0.2f)) {      // 自动治疗到满 = 治好了，不显示
+                out.cure_on = true; out.cure_self = e.cure_self; out.cure_val = v; out.cure_max = e.cure_max;
+                out.cure_full = v >= e.cure_max - 0.2f;
+            }
+        }
+        if (e.hook_on) {
+            float rem = e.hook_frz ? e.hook_val : e.hook_val - e.hook_sp * (float)(gnow - e.hook_t);
+            if (rem > 100) rem = 100;
+            // 到 100 直接不显示(用户 11-24)：淘汰后游戏还要播几秒处决动画，这段时间 hook_uid 还在
+            if (rem > 0.05f) { out.hook_on = true; out.hook_frz = e.hook_frz; out.hook_elapsed = 100.f - rem; }
+            else out.hook_done = true;
+        }
+        return out.cure_on || out.hook_on || out.hook_done;
+    }
+    return false;
+}
 
 static inline bool available() { return g_available; }
 static inline const char *status_text() { return g_status[0] ? g_status : T("未启动", "not started"); }
@@ -1787,14 +2012,14 @@ static bool hunter_body(uint64_t &obj)
 
 // 自动盖板目标的场景对象：全部监管(联合狩猎 2 个)，梦之女巫换成被操控的信徒，
 // 只返回跟我在同一个世界的(约瑟夫镜世界：游戏 check_in_same_world 不过就不判)。返回个数，准备阶段为 0
-struct HunterTarget { uint64_t obj; bool armor; };
+struct HunterTarget { uint64_t obj; bool armor; uint64_t inst; };
 static int hunter_targets(HunterTarget *out, int cap)
 {
     if (!g_available) return 0;
     const Snapshot &s = g_buf[g_active];
     int n = 0;
     for (int i = 0; i < s.hunter_count && n < cap; i++)
-        if (s.hunter_in_photo[i] == s.in_mirror) out[n++] = {s.hunters[i], s.hunter_armor[i]};
+        if (s.hunter_in_photo[i] == s.in_mirror) out[n++] = {s.hunters[i], s.hunter_armor[i], s.hunter_inst[i]};
     return n;
 }
 
