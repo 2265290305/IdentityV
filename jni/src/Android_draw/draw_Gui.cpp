@@ -13,6 +13,7 @@
 #include "PyScene.h"
 #include "AutoPallet.h"
 #include "AutoQte.h"
+#include "AutoStruggle.h"
 #include "AutoMusician.h"
 #include "AutoDrinker.h"
 #include "NativeBones.h"
@@ -272,6 +273,12 @@ static const CfgItem CFG_ITEMS[] = {
     {"qte_touch_x", CFG_FLOAT, &AutoQte::touch_x},                {"qte_touch_y", CFG_FLOAT, &AutoQte::touch_y},
     {"qte_lead_ms", CFG_INT, &AutoQte::lead_ms},                  {"qte_time_jitter_ms", CFG_INT, &AutoQte::time_jitter_ms},
     {"qte_hold_ms", CFG_INT, &AutoQte::hold_ms},                  {"qte_jitter_px", CFG_INT, &AutoQte::jitter_px},
+    // 自动挣扎(普通经典局求生者)
+    {"struggle_enabled", CFG_BOOL, &AutoStruggle::enabled},       {"struggle_show_touch", CFG_BOOL, &AutoStruggle::show_touch_point},
+    {"struggle_l_x", CFG_FLOAT, &AutoStruggle::l_x},              {"struggle_l_y", CFG_FLOAT, &AutoStruggle::l_y},
+    {"struggle_r_x", CFG_FLOAT, &AutoStruggle::r_x},              {"struggle_r_y", CFG_FLOAT, &AutoStruggle::r_y},
+    {"struggle_interval_ms", CFG_INT, &AutoStruggle::interval_ms}, {"struggle_time_jitter_ms", CFG_INT, &AutoStruggle::time_jitter_ms},
+    {"struggle_hold_ms", CFG_INT, &AutoStruggle::hold_ms},        {"struggle_jitter_px", CFG_INT, &AutoStruggle::jitter_px},
     // 作曲家修机节奏
     {"mus_enabled", CFG_BOOL, &AutoMusician::enabled},            {"mus_show_touch", CFG_BOOL, &AutoMusician::show_touch_point},
     {"mus_l_x", CFG_FLOAT, &AutoMusician::l_x},                   {"mus_l_y", CFG_FLOAT, &AutoMusician::l_y},
@@ -1573,6 +1580,8 @@ void read_thread(long int PD1,long int PD2,long int PD3)
     PyStun::start();
     // 自动校准：独立线程，开着时 4ms 轮询 UIBattle.inc_flag(见 AutoQte.h)
     AutoQte::start();
+    // 自动挣扎：独立线程 10ms 轮询 UIBattleStruggle.struggle_flag，挣扎时按 500ms 合计间隔左右交替点(见 AutoStruggle.h)
+    AutoStruggle::start();
     // 作曲家修机节奏：独立线程，开着且在修机时 3ms 轮询两条轨道(见 AutoMusician.h)
     AutoMusician::start();
     // 调酒师自动给酒：读 UIBattle.inter_widget_info 里给酒按钮(118)的可见/可点，30ms 一轮(见 AutoDrinker.h)
@@ -2758,6 +2767,21 @@ void Draw_Main(ImDrawList *Draw){
         Draw->AddLine({tp.x - 12, tp.y}, {tp.x + 12, tp.y}, c, 2.0f);
         Draw->AddLine({tp.x, tp.y - 12}, {tp.x, tp.y + 12}, c, 2.0f);
         Draw->AddText({tp.x + 46, tp.y + 8}, c, T("校准触摸点", "QTE tap point"));
+    }
+    // 自动挣扎的左右两个按钮触摸点(绿色)
+    if (AutoStruggle::show_touch_point) {
+        const ImColor c(0, 255, 0, 255);
+        const ImVec2 pts[2] = { ImVec2(AutoStruggle::l_x, AutoStruggle::l_y), ImVec2(AutoStruggle::r_x, AutoStruggle::r_y) };
+        const char *names[2] = { T("挣扎左", "Struggle L"), T("挣扎右", "Struggle R") };
+        for (int k = 0; k < 2; k++) {
+            const ImVec2 tp = pts[k];
+            Draw->AddCircle(tp, 40.0f, c, 32, 3.0f);
+            if (AutoStruggle::jitter_px > 0)
+                Draw->AddCircle(tp, (float)AutoStruggle::jitter_px, ImColor(255, 255, 0, 255), 24, 2.0f);
+            Draw->AddLine({tp.x - 12, tp.y}, {tp.x + 12, tp.y}, c, 2.0f);
+            Draw->AddLine({tp.x, tp.y - 12}, {tp.x, tp.y + 12}, c, 2.0f);
+            Draw->AddText({tp.x + 46, tp.y + 8}, c, names[k]);
+        }
     }
     // 作曲家两个修机键的触摸点(橙色)
     if (AutoMusician::show_touch_point) {
@@ -4890,6 +4914,13 @@ void Layout_tick_UI(bool *main_thread_flag) {
             settings_button("qte");
             ImGui::TreePop();
             }
+
+            // 自动挣扎：普通经典局求生者，挣扎时左右交替点击(见 AutoStruggle.h)，默认关
+            if (sub_fold("自动挣扎", "Auto Struggle", "sf_struggle", AutoStruggle::enabled, AutoStruggle::enabled && svr_battle, false)) {
+            ImGui::Checkbox(T("开启##auto_struggle", "Enable##auto_struggle"), &AutoStruggle::enabled);
+            settings_button("struggle");
+            ImGui::TreePop();
+            }
         }
 
         // 发布版本: 注入功能已停用
@@ -5116,6 +5147,24 @@ static void draw_settings_window()
         ImTextT("命中%d 失败%d 跳过%d", "hit%d fail%d skip%d",
                 AutoQte::g_hit.load(), AutoQte::g_fail.load(), AutoQte::g_skip.load());
         ImTextT("上次: %s", "Last: %s", AutoQte::last_result());
+    }
+
+    // 自动挣扎：左右挣扎按钮的触摸点、合计间隔
+    if (settings_section("自动挣扎", "Auto Struggle", "struggle")) {
+        ImGui::Checkbox(T("显示触摸点##st_tp", "Show Touch Point##st_tp"), &AutoStruggle::show_touch_point);
+        ImGui::SliderFloat(T("左键 X##st_lx", "Left X##st_lx"), &AutoStruggle::l_x, 0.0f, mw, "%.0f");
+        ImGui::SliderFloat(T("左键 Y##st_ly", "Left Y##st_ly"), &AutoStruggle::l_y, 0.0f, mh, "%.0f");
+        ImGui::SliderFloat(T("右键 X##st_rx", "Right X##st_rx"), &AutoStruggle::r_x, 0.0f, mw, "%.0f");
+        ImGui::SliderFloat(T("右键 Y##st_ry", "Right Y##st_ry"), &AutoStruggle::r_y, 0.0f, mh, "%.0f");
+        help_marker("两边合计的点击间隔；左右交替。坐标为 0 时不点",
+                    "Combined interval for both sides; alternates left/right. Coords 0 = no taps");
+        ImGui::SliderInt(T("间隔(ms)##st_iv", "Interval (ms)##st_iv"), &AutoStruggle::interval_ms, 50, 1000);
+        ImGui::SliderInt(T("间隔随机(±ms)##st_tj", "Interval jitter (ms)##st_tj"), &AutoStruggle::time_jitter_ms, 0, 150);
+        ImGui::SliderInt(T("按住(ms)##st_hold", "Hold (ms)##st_hold"), &AutoStruggle::hold_ms, 10, 120);
+        ImGui::SliderInt(T("位置随机(px)##st_jp", "Jitter (px)##st_jp"), &AutoStruggle::jitter_px, 0, 60);
+        ImTextT("状态: %s", "Status: %s", AutoStruggle::status_text());
+        ImTextT("成功%d 失败%d", "ok%d fail%d", AutoStruggle::g_ok.load(), AutoStruggle::g_fail.load());
+        ImTextT("上次: %s", "Last: %s", AutoStruggle::last_result());
     }
     ImGui::End();
 }
