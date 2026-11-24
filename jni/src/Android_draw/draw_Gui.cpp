@@ -4587,7 +4587,13 @@ void Layout_tick_UI(bool *main_thread_flag) {
         ImGui::PushStyleColor(ImGuiCol_Text,          ImVec4(1, 1, 1, 1));
         if (ImGui::Button(exit_armed ? T("再点一次确认退出###exit", "Tap again to exit###exit")
                                      : T("结束进程###exit", "Exit###exit"))) {
-            if (exit_armed) exit(0);
+            if (exit_armed) {
+                // 不用 exit()：它会析构静态对象，而各功能的 detach 线程还在跑，用到已析构的容器/锁就崩(2026-11-24 tombstone)。
+                // 配置是手动保存的，没有东西要在退出时收尾；等 50ms 让日志线程把管道里剩的写完
+                fflush(stdout);
+                usleep(50 * 1000);
+                _exit(0);
+            }
             exit_armed_at = ImGui::GetTime();
         }
         ImGui::PopStyleColor(4);
