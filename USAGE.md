@@ -19,7 +19,7 @@
 
 Put the compiled `.sh` file into the device's `/data` directory.
 
-> ℹ️ The `.sh` file has an **8-random-letter** name that changes every build (e.g. `vlcpksat.sh` in this package),
+> ℹ️ The `.sh` file has an **8-random-letter** name that changes every build (e.g. `cozvenkw.sh` in this package),
 > so each artifact differs byte-for-byte and dodges hash blacklists. It is a compiled executable, not a shell script.
 
 ### 2. Pick a kernel driver
