@@ -2252,6 +2252,15 @@ static void copycat_append_tags(int seat, char *out, size_t cap)
     };
     if (!st.dead && (st.soul || st.changing)) add(T(" 灵体", " Spirit"), 0);
     if (st.stealth) add(T(" 隐身", " Stealth"), 0);
+    // 烟花：挂在这个人身上的炸弹 + 剩余秒数(PySelf::bomb_of，见 PySelf.h 烟花炸弹那节)
+    {
+        float sec = 0; bool paused = false;
+        if (!st.dead && st.uid && PySelf::bomb_of(st.uid, sec, paused) && len < cap) {
+            const char *fmt = paused ? T(" 烟花%.0fs(暂停)", " Firework %.0fs(paused)") : T(" 烟花%.0fs", " Firework %.0fs");
+            int n = snprintf(out + len, cap - len, fmt, (double)sec);
+            if (n > 0) len += (size_t)n;
+        }
+    }
     if (st.face_as > 0) add(T(" 扮%d号", " as #%d"), st.face_as);
     if (st.identity == 302 && !st.dead) {
         bool first = true;

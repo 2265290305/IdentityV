@@ -122,7 +122,7 @@ static inline bool is_copycat_player_type(int t) {
 // boxed   = 被送货员装着(GameStateComponent.game_state == Boxed)：位置每 tick 被设成送货员的，不画，改在送货员名字后列出
 // face_as = 千面人变身中扮的号码(FaceManComponent.face_status == Change 时 tar_face_id + 1)，0 = 没变身
 // ptype   = 来自 units_by_type 哪个键(1088/1210/1211)，身份簿收入/拒收日志用
-struct CopycatEntry { uint64_t body; int identity; int seat; bool flags_ok, dead, stealth, soul, changing, boxed; int face_as; int ptype; };
+struct CopycatEntry { uint64_t body; int identity; int seat; bool flags_ok, dead, stealth, soul, changing, boxed; int face_as; int ptype; int64_t uid; };
 
 struct Snapshot {
     uint64_t anchor;                  // 当前操控单位的场景对象，0 = 没读到
@@ -1057,6 +1057,109 @@ static void stage_publish(const StageView &v)
     g_stage_active.store(w);
 }
 
+// ---- 烟花炸弹(CopycatBombSystem，2026-11-24 反编译)：
+//   系统 = combat单位.core.system_instances['systems_copycat.CopycatBombSystem']
+//   uid2bomb 的值 = Bomb；Bomb.attach_uid = 挂在谁身上(= 那个玩家的 uid)；Bomb.explode_time = 爆炸的游戏时刻，
+//   剩余 = explode_time − now(now = 单位的 now，和游戏时钟同钟)；暂停中(is_pause)用 left_time
+struct BombPub { int64_t uid; float left; bool paused; };
+struct BombSet { BombPub b[16]; int n; };
+static BombSet g_bombs_pub[2];
+static std::atomic<int> g_bombs_active{0};
+static uint64_t g_bomb_um = 0, g_bomb_sys = 0;
+static int64_t g_bomb_last_try = 0;
+static int64_t g_bm_i_core = -1, g_bm_i_sysinst = -1, g_bm_i_ubomb = -1, g_bm_i_attach = -1,
+              g_bm_i_expl = -1, g_bm_i_pause = -1, g_bm_i_left = -1, g_bm_i_now = -1;
+
+static bool bomb_num(uint64_t vp, double &out)
+{
+    if (!PyCore::is_obj(vp)) return false;
+    uint8_t b[24];
+    if (!vm_readv(vp, b, sizeof(b))) return false;
+    uint64_t tp = 0; memcpy(&tp, b + 8, 8); tp &= 0x00FFFFFFFFFFFFFFULL;
+    if (tp == PyRoot::g_float_type) { memcpy(&out, b + 16, 8); return std::isfinite(out); }
+    int64_t v = 0;
+    if (!PyCore::read_int(vp, v)) return false;
+    out = (double)v;
+    return true;
+}
+
+static void scan_bombs(uint64_t um)
+{
+    if (um != g_bomb_um) { g_bomb_um = um; g_bomb_sys = 0; }
+    const int w = 1 - g_bombs_active.load();
+    BombSet &out = g_bombs_pub[w];
+    out.n = 0;
+    if (g_any_cu) {
+        PyCore::InstView cv, kv;
+        bool has = false;
+        if (PyCore::inst_view(g_any_cu, cv)) {
+            // 系统对象每局找一次，找不到 1 秒重试
+            if (!g_bomb_sys && now_ms() - g_bomb_last_try >= 1000) {
+                g_bomb_last_try = now_ms();
+                uint64_t core = PyCore::inst_attr(cv, g_bm_i_core, "core", has);
+                if (has && PyCore::inst_view(core, kv)) {
+                    uint64_t si = PyCore::inst_attr(kv, g_bm_i_sysinst, "system_instances", has);
+                    int64_t i = has ? find_key(si, "systems_copycat.CopycatBombSystem", -1) : -1;
+                    if (i >= 0) g_bomb_sys = get_attr(si, i);
+                }
+            }
+            if (g_bomb_sys) {
+                double now = -1;
+                uint64_t nv = PyCore::inst_attr(cv, g_bm_i_now, "now", has);
+                if (!has || !bomb_num(nv, now)) now = -1;
+                PyCore::InstView sv;
+                if (!PyCore::inst_view(g_bomb_sys, sv)) { g_bomb_sys = 0; }
+                else if (now >= 0) {
+                    uint64_t ub = PyCore::inst_attr(sv, g_bm_i_ubomb, "uid2bomb", has);
+                    PyCore::Dict bk;
+                    if (has && PyCore::read_dict(ub, bk)) {
+                        for (int64_t j = 0; j < bk.n_entries && out.n < 16; j++) {
+                            uint64_t bomb = getPtr64(value_slot(bk, j));
+                            PyCore::InstView bv;
+                            if (!PyCore::inst_view(bomb, bv)) continue;
+                            int64_t att = 0; double expl = -1, left = -1; bool paused = false;
+                            uint64_t a = PyCore::inst_attr(bv, g_bm_i_attach, "attach_uid", has);
+                            if (!has || !PyCore::read_int(a, att)) continue;
+                            uint64_t e = PyCore::inst_attr(bv, g_bm_i_expl, "explode_time", has);
+                            if (!has || !bomb_num(e, expl)) continue;
+                            uint64_t l = PyCore::inst_attr(bv, g_bm_i_left, "left_time", has);
+                            bomb_num(l, left);
+                            uint64_t pz = PyCore::inst_attr(bv, g_bm_i_pause, "is_pause", has);
+                            paused = has && pz == PyRoot::g_true;
+                            BombPub &bp = out.b[out.n++];
+                            bp.uid = att;
+                            bp.paused = paused;
+                            bp.left = (float)(paused ? left : expl - now);
+                            if (bp.left < 0) bp.left = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {   // 炸弹数量变了才打一行(核对 uid 与剩余秒数是否合理)
+        static int last_n = -1;
+        if (out.n != last_n) {
+            last_n = out.n;
+            printf("[烟花] 炸弹%d个", out.n);
+            for (int i = 0; i < out.n; i++)
+                printf(" uid=%lld 剩余=%.1f%s", (long long)out.b[i].uid, out.b[i].left, out.b[i].paused ? "(暂停)" : "");
+            printf("\n");
+            fflush(stdout);
+        }
+    }
+    g_bombs_active.store(w);
+}
+
+// 挂在 uid 身上的炸弹：sec = 剩余秒，paused = 是否暂停中
+static bool bomb_of(int64_t uid, float &sec, bool &paused)
+{
+    const BombSet &s = g_bombs_pub[g_bombs_active.load()];
+    for (int i = 0; i < s.n; i++)
+        if (s.b[i].uid == uid) { sec = s.b[i].left; paused = s.b[i].paused; return true; }
+    return false;
+}
+
 // 指挥家舞台状态(见 StageView)。系统对象每局找一次并缓存；找不到时 1 秒重试一次
 static void scan_stage(uint64_t um)
 {
@@ -1196,6 +1299,11 @@ static void collect_copycat(uint64_t ubt, uint64_t um_for_stage, Snapshot &res)
             memset(&e, 0, sizeof(e));
             e.body = body;
             e.ptype = ptype;
+            static int64_t g_cc_i_uid = -1;                    // 烟花按 Bomb.attach_uid(= 目标的 uid) 找人，这里收 uid
+            g_cc_i_uid = resolve_index(d, dk, g_cc_i_uid, "uid");
+            int64_t uid_v = 0;
+            if (g_cc_i_uid >= 0) read_int(getPtr64(value_slot(dk, g_cc_i_uid)), uid_v);
+            e.uid = uid_v;
             int64_t v = 0;
             g_cc_i_index = resolve_index(d, dk, g_cc_i_index, "copycat_index");
             // 号码读两遍(2026-11-18「13号 ?」)：跨进程读，键校验和取值不是原子的 —— 中间 dict 扩容/页被换出，
@@ -1294,6 +1402,7 @@ static void collect_copycat(uint64_t ubt, uint64_t um_for_stage, Snapshot &res)
         g_dir_active.store(dw);
     }
     scan_stage(um_for_stage);
+    scan_bombs(um_for_stage);
 
     // 额外单位:真正没号码没身份、只能按 position 画固定标签的 —— 只剩食人鬼(地图生物)。
     // 导演分身/傀儡(1210/1211)已改走上面的"号码+身份"身份簿。普通模仿者局 1203 键不存在,收不到东西。
@@ -1326,7 +1435,7 @@ static void collect_copycat(uint64_t ubt, uint64_t um_for_stage, Snapshot &res)
 // 只在界面上「模仿者模式」打开时记(g_book_enabled)，关掉就清空。
 // 发布方式跟 Snapshot 一样双缓冲，但**不依赖锚点成功** —— 锚点那步失败时簿子照样更新和发布
 // 状态变化打日志 [模仿者] N号 ...(上机核对 _is_dead 等字段名用，pull idv_logs/latest.log 看)
-struct CopycatSeat { bool known; uint64_t body; int identity; bool dead, stealth, soul, changing, boxed; int face_as; };
+struct CopycatSeat { bool known; uint64_t body; int identity; bool dead, stealth, soul, changing, boxed; int face_as; int64_t uid; };
 struct CopycatBook { CopycatSeat seat[MAX_COPYCAT]; int self_seat; };   // seat[号码-1]；self_seat 从 1 开始，0 = 不知道
 static CopycatBook g_book[2];
 static std::atomic<int> g_book_active{0};
@@ -1374,6 +1483,7 @@ static void book_merge(const Snapshot &res, uint64_t um)
         const CopycatEntry &e = res.copycat[i];
         if (e.seat < 1 || e.seat > MAX_COPYCAT) continue;       // 号码读不到就不知道记到哪一格
         CopycatSeat &b = g_book_work.seat[e.seat - 1];
+        if (e.uid) b.uid = e.uid;
         if (!b.known) {
             const int k = e.seat - 1;
             int owner = 0;                                       // body 已经属于簿子里另一个号码 = 同一个人被读出了第二个号码
