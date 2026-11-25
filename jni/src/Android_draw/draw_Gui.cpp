@@ -26,6 +26,7 @@
 #include "GameCtx.h"
 #include "WaxAim.h"
 #include "PyStun.h"
+#include "PyBirthArea.h"
 #include <linux/input.h>
 #include <sstream>
 #include <iomanip>
@@ -182,6 +183,7 @@ static bool show_window = true;  // 音量键控制：音量下=隐藏，音量�
 static bool voice = true;
 static bool show_sohook = false;  // 骨骼与进度覆盖层
 static bool show_genius_tree = true;  // 监管天赋树(径向图，独立可拖动窗口)
+static bool show_birth_area = true;   // 选点：我是监管时画在游戏选点面板的格子上
 static bool show_crosshair = true;    // 准星(所有角色通用)，位置 = WaxAim::aim_x/aim_y
 static bool shot_hide_menu = false;     // 截图时先把主菜单藏起来
 // 准星位置按角色(pid)分别记：配置文件里每个角色一行 xhair=pid,x,y。换角色时自动套用；
@@ -239,7 +241,7 @@ static const CfgItem CFG_ITEMS[] = {
     {"show_prophet", CFG_BOOL, &show_draw_prophet},    {"redqueen_mode", CFG_BOOL, &redqueenmod},
     {"show_cipher", CFG_BOOL, &show_draw_secret_mechine}, {"show_role", CFG_BOOL, &show_draw_Role},
     {"debug", CFG_BOOL, &Debugging},
-    {"show_genius_tree", CFG_BOOL, &show_genius_tree},
+    {"show_genius_tree", CFG_BOOL, &show_genius_tree}, {"show_birth_area", CFG_BOOL, &show_birth_area},
     // 娱乐模式
     {"copycat_mode", CFG_BOOL, &copycat_mode},         {"waterfight_mode", CFG_BOOL, &waterfight_mode},
     // 固定信息
@@ -1561,6 +1563,8 @@ void read_thread(long int PD1,long int PD2,long int PD3)
     PyGenius::start(libbase);
     // 游戏阶段(大厅/准备/局内)：读 g_ui_mgr.ui_dict 里挂着哪个 UI 对象，独立线程 500ms 一轮
     PyScene::start(libbase);
+    // 准备阶段出生区选择(我是监管时)：独立线程 300ms 一轮，只在准备阶段读
+    PyBirthArea::start(libbase);
     // 自身锚点(g_cam_ctrl.unit)与废弃模型黑名单：100ms 一轮，切换操控对象时要立刻跟上
     PySelf::start(libbase);
     // 林中童话(打水仗 BR)：玩家[1601]+物资[1602/1606]，独立线程 100ms 一轮，只在 waterfight_mode 时绘制
@@ -2152,6 +2156,70 @@ static void DrawGeniusTree(ImDrawList *dl, ImVec2 center, float scale, const PyG
 }
 
 
+// 座位号 -> 求生者大天赋文字(准备阶段的实时天赋，同预知行)。还没读到时返回 false
+static bool birth_talent_text(int seat, char *out, size_t cap)
+{
+    out[0] = 0;
+    if (!seat) return false;
+    for (int i = 0, n = PyGenius::civ_size(); i < n; i++) {
+        int st = 0, pid = 0; uint32_t bits = 0;
+        if (!PyGenius::civ_at(i, st, pid, bits) || st != seat || bits == 0) continue;
+        PyGenius::Info tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.camp = 2; tmp.genius_bits = bits; tmp.genius_state = PyGenius::GENIUS_COMPLETE;
+        PyGenius::GeniusLine seg;
+        PyGenius::genius_segments(tmp, seg);
+        snprintf(out, cap, "%s%s%s", seg.pre, seg.flywheel, seg.post);
+        return out[0] != 0;
+    }
+    return false;
+}
+
+// 选点：画在游戏选点面板的格子上(布局见 PyBirthArea.h)。每个求生者：上边角色名、下边大天赋，中间留给游戏自己的头像
+static void DrawBirthArea(ImDrawList *dl, const PyBirthArea::Snap &s)
+{
+    if (!s.hunter || s.n_sel == 0 || s.dw <= 0.f) return;
+    if (!s.panel_ready) return;                                         // 没有面板 / 进场动画没放完
+    const float k = displayInfo.width / s.dw;
+    const BirthAreaData::Group *g = PyBirthArea::group_info(s.group);
+    if (!g) {                                                           // 新地图不在表里：明说，不瞎画
+        fi_text(dl, displayInfo.width * 0.5f - 160, 200, 28, IM_COL32(255,200,0,255), T("选点：这张图的格子不在表里", "Spawn picks: map not in table"));
+        return;
+    }
+    ImFont *font = ImGui::GetFont();
+    for (const auto &c : BirthAreaData::CELLS) {
+        if (c.group != s.group) continue;
+        const float cx0 = s.ox * k + (c.x0 - g->cx) * g->scale * k, cx1 = s.ox * k + (c.x1 - g->cx) * g->scale * k;
+        const float base = displayInfo.height - s.oy * k;
+        const ImVec2 a(cx0, base + (c.y0 - g->cy) * g->scale * k), b(cx1, base + (c.y1 - g->cy) * g->scale * k);
+        const float w = b.x - a.x, sz = fminf(24.f * k, w / 5.0f);
+        auto line = [&](float size, float yy, ImU32 col, const char *txt) {  // 居中一行，太宽就缩到格子里，黑描边
+            ImVec2 t = font->CalcTextSizeA(size, 99999.f, 0.f, txt);
+            if (t.x > w - 6) { size *= (w - 6) / t.x; t = font->CalcTextSizeA(size, 99999.f, 0.f, txt); }
+            const float x = a.x + (w - t.x) / 2;
+            for (int d = 0; d < 4; d++)
+                dl->AddText(font, size, ImVec2(x + (d & 1 ? 1.5f : -1.5f), yy + (d & 2 ? 1.5f : -1.5f)), IM_COL32(0,0,0,230), txt);
+            dl->AddText(font, size, ImVec2(x, yy), col, txt);
+        };
+        float top = a.y + 7 * k, bot = b.y - 7 * k;                     // 同一格有多人(联合狩猎)时往中间叠
+        for (int i = 0; i < s.n; i++) {
+            const PyBirthArea::Row &r = s.rows[i];
+            if (r.zone != c.id || r.camp != 2) continue;
+            char nm[64], tl[160];
+            const char *name = PyBirthArea::civ_name(r.pid);
+            if (name) snprintf(nm, sizeof(nm), r.seat ? "%d %s" : "%.0d%s", r.seat, name);
+            else      snprintf(nm, sizeof(nm), T("角色%d", "role %d"), r.pid);
+            line(sz, top, IM_COL32(255,255,255,255), nm);
+            top += sz * 1.05f;
+            if (birth_talent_text(r.seat, tl, sizeof(tl))) {
+                bot -= sz * 0.9f;
+                line(sz * 0.85f, bot, IM_COL32(255,200,0,255), tl);
+            }
+        }
+    }
+}
+
+
 // ---- VP 矩阵校验(指针范围 + 16 个值全部有限) ----
 // 本机用户态指针都在 0x77xx/0x79xx 段，与启动扫描用的范围一致
 static inline bool is_user_ptr(uint64_t p) { return p > 0x5000000000 && p < 0x8000000000; }
@@ -2693,7 +2761,8 @@ void Draw_Main(ImDrawList *Draw){
 
     // 模仿者局没有监管，类名兜底会把场景里的 chr\boss\spkantan(磁铁)当成监管报出来，不显示
     // 场合：局外(大厅/准备)照常；局内只在经典局显示(娱乐模式不需要)
-    if (show_draw_prophet && !PySelf::copycat_active() && (!PyScene::in_match() || PyScene::in_battle())){
+    // 我是监管的选点期间不显示(用户 11-26)，下面的求生者天赋行同理
+    if (show_draw_prophet && !PyBirthArea::g_active && !PySelf::copycat_active() && (!PyScene::in_match() || PyScene::in_battle())){
         if (PyScene::in_lobby()){
             // 大厅：不报上一局残留的监管名，改显示运行状态(绿字)
             const char *ok = T("当前运行正常", "Running normally");
@@ -2724,7 +2793,7 @@ void Draw_Main(ImDrawList *Draw){
     //   数据来自 g_avatar.final_genius_dict(实时；60 秒差分实测只有它跟着对面换天赋变)，座位号来自 uid2pos，见 PyGenius.h
     //   不再显示监管辅助特质(用户 2026-09-24 决定不要)；也不再看花名册 —— 大厅里那是上一局的旧数据
     //   联合狩猎 8 个求生者：每行 4 个，超过就换第二行(2026-10-25)
-    if (show_draw_prophet && PySelf::in_lobby() && PyGenius::prep_as_hunter() && PyGenius::civ_size() > 0) {
+    if (show_draw_prophet && !PyBirthArea::g_active && PySelf::in_lobby() && PyGenius::prep_as_hunter() && PyGenius::civ_size() > 0) {
         char line[320];
         int len = 0, in_line = 0;
         float line_y = 165;
@@ -2755,6 +2824,9 @@ void Draw_Main(ImDrawList *Draw){
             Draw->AddText({px - (ts2.x / 2), line_y}, ImColor(255, 200, 0, 255), line);
         }
     }
+
+    // 选点：画在游戏选点面板上(见 PyBirthArea.h)，只在准备阶段我是监管时有内容
+    if (show_birth_area) DrawBirthArea(Draw, PyBirthArea::snapshot());
 
     // 自动盖板的触摸点：对准游戏里的交互(放板)按钮
     if (AutoPallet::show_touch_point) {
@@ -4694,6 +4766,9 @@ void Layout_tick_UI(bool *main_thread_flag) {
                 ImGui::TableNextColumn();
                 ImGui::Checkbox(T("监管天赋树", "Hunter Talent Tree"), &show_genius_tree);   // 径向图，独立可拖动窗口
                 help_marker("单独的窗口，显示监管点了哪些天赋", "Separate window showing the hunter's talent picks");
+                ImGui::TableNextColumn();
+                ImGui::Checkbox(T("选点", "Spawn Picks"), &show_birth_area);
+                help_marker("我是监管时，在游戏选点面板的格子上写出每个求生者的角色和大天赋", "As hunter, writes each survivor's character and talents on the game's spawn-pick panel");
                 ImGui::EndTable();
             }
         }
@@ -4948,7 +5023,8 @@ void Layout_tick_UI(bool *main_thread_flag) {
 
     // 监管天赋树(径向图)：独立可拖动/缩放窗口。数据用 Info.genius_levels[1..40]，纯显示。
     // 跟主菜单一样绑音量键(show_window)：音量下一起隐藏、音量上一起显示。
-    if (show_genius_tree && show_window) {   // 不按场合隐藏(用户 11-19)：大厅里就能看到、拖动调位置，进局数据一到立刻显示
+    // 选点期间不显示(用户 11-26：那时屏幕上监管信息太多)，选点结束自动恢复
+    if (show_genius_tree && show_window && !PyBirthArea::g_active) {   // 不按场合隐藏(用户 11-19)：大厅里就能看到、拖动调位置，进局数据一到立刻显示
         float side = displayInfo.height * 0.8f;          // 默认占 80% 屏高(正方形)
         ImGui::SetNextWindowSize(ImVec2(side, side), ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowBgAlpha(panel_alpha);
@@ -5000,6 +5076,7 @@ void Layout_tick_UI(bool *main_thread_flag) {
         }
         ImGui::End();
     }
+
 }
 
 // ---- 详细设置窗口(二级)：设完就不管的参数都在这里，主菜单每个功能旁的「设置」按钮会打开并展开对应一节 ----

@@ -19,7 +19,7 @@
 
 Put the compiled `.sh` file into the device's `/data` directory.
 
-> ℹ️ The `.sh` file has an **8-random-letter** name that changes every build (e.g. `cozvenkw.sh` in this package),
+> ℹ️ The `.sh` file has an **8-random-letter** name that changes every build (e.g. `xemfthqc.sh` in this package),
 > so each artifact differs byte-for-byte and dodges hash blacklists. It is a compiled executable, not a shell script.
 
 ### 2. Pick a kernel driver
@@ -76,12 +76,12 @@ The overlay window (titled `New_Edition`) shows a live status row at the top: **
 
 Every feature is gated by **mode / faction / character** and only runs where it applies:
 
-- **Drawing**: hunter prophet, items, ciphers, bones, boxes, lines, hunter talent tree
+- **Drawing**: hunter prophet, items, ciphers, bones, boxes, lines, hunter talent tree, spawn picks (drawn on the game's own spawn-pick panel when you are the hunter)
 - **Fixed HUD**: talents, gates, cipher/gate panel, hunter trait, survivor talents, knight prediction (position/size tuned in *Settings*)
 - **Crosshair**: generic crosshair, style/size/thickness remembered per character
 - **Role-specific**: Wax Artist aim assist, Red Queen mirror, Mad Eyes console map, Composer auto-decode, Barmaid auto-serve
 - **Fun modes**: Copycat (identity book), Forest's Fable (water-fight BR)
-- **Automation**: auto pallet (with fast-hunter prediction), auto QTE calibration
+- **Automation**: auto pallet (with fast-hunter prediction), auto QTE calibration, auto struggle
 
 > The main menu only holds toggles and parameters you tune mid-match; the **Settings** button next to each feature opens a secondary window with the set-and-forget stuff (touch-point coordinates, test buttons, HUD positions).
 
