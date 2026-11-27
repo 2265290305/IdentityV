@@ -264,6 +264,10 @@ static bool read_unit(uint64_t M, bool is_self, Skeleton &out)
     uint8_t flag0 = 0;
     vm_readv(POSE + 0x24, &flag0, 1);
     int got = pose_world(POSE, nm, wm, rx, ry, rz, rok, bl.pose_mode);
+    // 读的过程中游戏切了双缓冲(-1)：马上重读。原来直接丢掉这一帧，方框退回写死高度、骨骼不画，
+    // 整个人(框/名字/距离/天赋)闪一下；近处每帧都在切的人每 10 秒能撞上 2~7 次(2026-11-28 诊断版实测)
+    for (int retry = 0; got < 0 && retry < 2; retry++)
+        got = pose_world(POSE, nm, wm, rx, ry, rz, rok, bl.pose_mode);
     if (got == 0 && is_self) setlog("骨骼: 姿态数组读不到(pose 双缓冲/ARRAY)");
     if (got <= 0) return false;
 
