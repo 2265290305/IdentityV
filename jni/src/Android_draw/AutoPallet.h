@@ -66,7 +66,14 @@
 #include "GameCtx.h"
 #include "PyPanel.h"
 #include "PyStiff.h"
+#include "PyDash.h"
 #include "TouchHelperA.h"
+
+// 旧的"快速监管预判"(实测速度过门槛就把位置直线外推 lead_ms)2026-11-28 封存：测速受网络包阶梯更新干扰、不看墙、门槛随网络要调。
+// 强位移监管改成按技能单独算(PyDash.h：红蝶刹那生灭 / 鹿头钩墙)。置 1 恢复旧逻辑和它的菜单项；配置键一直保留
+#ifndef AUTOPALLET_LEGACY_PREDICT
+#define AUTOPALLET_LEGACY_PREDICT 0
+#endif
 
 extern float dist_scale;   // draw_Gui.cpp：1 米 = 11.886 游戏单位
 
@@ -100,6 +107,29 @@ static bool  show_touch_point = false;
 // 拖到僵直结束前 stiff_lead_ms 以内才砸，把僵直时间用满。小区(原判定区)里的僵直也等(用户定)
 static bool  stiff_on = true;
 static int   stiff_lead_ms = 100;
+// 红蝶/鹿头 技能分支(2026-11-28)：看到技能阶段开头就按游戏规则推出他什么时候进板子的完整砸中区，
+// 让服务端开始倒板的时刻落在他进区前 dash_margin_ms：点击时刻 = 看到开头 + 预计进区 − W − 余量，W = 延迟 + C(见下)
+static bool  dash_on = true;
+static int   dash_margin_ms = 60;
+
+// ---- 延迟自适配：W = 看到远端状态 → 服务端收到我们的放板并开始检查 ≈ RTT + C ----
+// RTT = 游戏自己测的 cur_net_delay(左上角那个数，每 2 秒 ping 一次)；C = 本地/服务端处理开销，每次自动点击后用
+// 「点击 → Python 看到板子状态变化」的用时 T 反推 C = T − 当时的 RTT，取最近 15 次中位数。样本不足 3 个用默认值
+static const float NET_RTT_DEFAULT = 80.f, NET_C_DEFAULT = 100.f;
+static float g_net_ms = -1.f;                 // 最近读到的游戏延迟，-1 = 没读到
+static float g_c_samples[15];
+static int   g_c_n = 0, g_c_pos = 0;
+static float net_c()
+{
+    if (g_c_n < 3) return NET_C_DEFAULT;
+    float s[15];
+    memcpy(s, g_c_samples, sizeof(float) * g_c_n);
+    for (int i = 1; i < g_c_n; i++) for (int j = i; j > 0 && s[j] < s[j - 1]; j--) { float x = s[j]; s[j] = s[j - 1]; s[j - 1] = x; }
+    return s[g_c_n / 2];
+}
+static inline float net_rtt() { return g_net_ms >= 0.f ? g_net_ms : NET_RTT_DEFAULT; }
+static inline float net_w()   { return net_rtt() + net_c(); }
+static inline int   net_c_samples() { return g_c_n; }
 static bool  show_range = false;           // 把附近板子的判定矩形画在地上
 static int   hold_ms = 30;                 // 按住时长
 static int   jitter_px = 50;              // 自动点击的位置随机半径(像素)，0 = 不随机。测试点击不随机
@@ -353,6 +383,27 @@ static bool hunter_velocity(const Track &k, int64_t now, float &vx, float &vy, i
     return true;
 }
 
+// ---- 红蝶/鹿头 技能分支：每段技能 × 每块板的预测结果(盖板线程独占) ----
+// t_in/t_out 都从"看到这段技能开头"起算(毫秒)，按 PyDash::pos_at 的路线 5ms 一步测完整砸中区(zone_test)
+static const float DASH_HORIZON_MS = 2000.f;
+struct DashPlan {
+    uint64_t inst = 0, board = 0; int64_t seen = 0;
+    bool  computed = false, stays = false, entered = false, late_logged = false, logged = false;
+    float t_in = -1.f, t_out = -1.f, w = 0.f, logged_t_in = -1.f;
+};
+static DashPlan g_plans[32];
+static DashPlan &dash_plan_of(uint64_t inst, int64_t seen, uint64_t board)
+{
+    DashPlan *old = &g_plans[0];
+    for (DashPlan &p : g_plans) {
+        if (p.inst == inst && p.seen == seen && p.board == board) return p;
+        if (p.seen < old->seen) old = &p;
+    }
+    *old = DashPlan();
+    old->inst = inst; old->seen = seen; old->board = board;
+    return *old;
+}
+
 static inline uint32_t xorshift(uint32_t &s)
 {
     s ^= s << 13; s ^= s >> 17; s ^= s << 5;
@@ -393,6 +444,7 @@ static void thread_main()
     int64_t  last_tap_ms = 0;         // 若辰 [sp+0x40]
     int64_t  last_candidate_ms = 0;
     uint64_t pending = 0;             // 点完等状态变化确认的那块
+    float    pending_net = -1.f;      // 点击时的游戏延迟(给延迟自适配算 C)
     int64_t  pending_ms = 0;
     uint32_t rng = (uint32_t)now_ms() | 1;
     bool     last_random = false;
@@ -447,6 +499,7 @@ static void thread_main()
             if (PyRoot::g_ready.load() && PyCore::read_inter_button(ib, why)) {
                 last_ok_ms = t;
                 g_btn_st = ib.alpha_st;
+                if (ib.net_ms >= 0.f) g_net_ms = ib.net_ms;
             } else {
                 bool not_in_battle = strstr(why, "不在局内") || strstr(why, "not in match");   // PyCore::read_inter_button 的那条原因
                 if (not_in_battle || t - last_ok_ms > BTN_HOLD_MS) g_btn_st = -1;
@@ -475,7 +528,7 @@ static void thread_main()
 
         // 监管：联合狩猎(2v8)有两个，逐个读坐标、测速，下面对每块板任一监管命中就算
         // 霸体(super_armor)的照样读坐标测速(霸体结束时速度现成)，只是不参与命中：游戏 is_butcher_can_hit 直接不判
-        struct Hunter { float H[3]; float vx, vy, mps; bool pred_on, circle, armor; PyStiff::Result stiff; };
+        struct Hunter { float H[3]; float vx, vy, mps; bool pred_on, circle, armor; PyStiff::Result stiff; PyDash::Event dash; uint64_t inst; };
         PySelf::HunterTarget tgs[PySelf::MAX_HUNTERS];
         uint64_t bodies[PySelf::MAX_HUNTERS];
         int nbody = PySelf::hunter_targets(tgs, PySelf::MAX_HUNTERS);
@@ -490,6 +543,12 @@ static void thread_main()
             if (enabled && stiff_on) h.stiff = PyStiff::update(tgs[i].inst, t);   // 每轮都跟，才能看到阶段开头
             if (!read_pos(bodies[i], h.H)) continue;
             h.armor = tgs[i].armor;
+            h.inst = tgs[i].inst;
+            h.dash = PyDash::Event();
+            if (enabled && dash_on) {                                // 每轮都跟，才能看到阶段开头
+                h.dash = PyDash::update(tgs[i].inst, t, h.H, S, PySelf::self_uid());
+                PyDash::check_moved(tgs[i].inst, t, h.H);
+            }
             // 破轮轮形态不放板：ButcherUnit._recover_broken_wheel 在 broken_wheel 为真时 _change_another_model，
             // 当前 model 换成 xxx_wheel.gim(每款皮肤都有一个；polun_e_pzz_wheel_dingzi 是钉子不是本体)
             std::string cn = class_name_of(bodies[i]);
@@ -502,7 +561,9 @@ static void thread_main()
             h.pred_on = false;
             if (hunter_velocity(k, t, h.vx, h.vy)) {
                 h.mps = sqrtf(h.vx * h.vx + h.vy * h.vy) / dist_scale;
+#if AUTOPALLET_LEGACY_PREDICT
                 h.pred_on = predict_fast && h.mps > fast_mps;
+#endif
             }
             {   // 菜单显示用的平滑速度(不参与判定)
                 float sx = 0.f, sy = 0.f;
@@ -586,6 +647,10 @@ static void thread_main()
         bool  sb_final = false;                      // 已经是最后一段(能倒数)
         float sb_f[3] = {0, 0, 0};
         int   armor_h = -1;                          // 有霸体监管站在某块板的判定区里(不放，状态行提示)
+        uint64_t db = 0;                             // 红蝶/鹿头 分支：到点该砸的板
+        float db_d = 1e30f, db_since = 0.f, db_wait = 1e30f;
+        PyDash::Kind db_kind = PyDash::NONE, db_wait_kind = PyDash::NONE;
+        DashPlan db_plan;
         int near_n = 0, standing_n = 0;
         for (int i = 0; i < nb; i++) {
             uint64_t o = boards[i];
@@ -652,11 +717,72 @@ static void thread_main()
                     // forward 读不到：这块板不做僵直补砸，走原来的逻辑
                 }
                 hit = hit_test(S, hu.H, bi, g_half_wid, hu.circle);
+#if AUTOPALLET_LEGACY_PREDICT
                 if (hit || hit_pred || !hu.pred_on) continue;
                 // 每 5ms 一个预测点，推到 lead_ms 为止(20ms 步长在高速下一步近半个判定区，会跳过边角)；高度沿用当前值
                 for (int dt = 5; dt <= lead_ms && !hit_pred; dt += 5) {
                     float P[3] = {hu.H[0] + hu.vx * dt / 1000.f, hu.H[1] + hu.vy * dt / 1000.f, hu.H[2]};
                     hit_pred = hit_test(S, P, bi, g_half_wid, hu.circle);
+                }
+#endif
+            }
+            // 红蝶/鹿头 技能分支：按游戏规则推出他进/出这块板完整砸中区的时刻，排点击时间
+            for (int h = 0; standing && h < nh; h++) {
+                const Hunter &hu = hs[h];
+                if (hu.armor || hu.dash.kind == PyDash::NONE) continue;
+                const int pi = PyPanel::find(o, bi.pos, how);
+                float f[3];
+                if (pi < 0 || !panel_forward(PyPanel::g_list[pi].scene, f)) continue;
+                DashPlan &pl = dash_plan_of(hu.inst, hu.dash.seen_ms, o);
+                // 鹿头路线开头就定了，算一次；红蝶目标在动(求生者在跑)，每轮重算
+                if (!pl.computed || hu.dash.kind == PyDash::BUTTERFLY) {
+                    pl.computed = true;
+                    pl.t_in = pl.t_out = -1.f; pl.stays = false;
+                    for (float tt = 0.f; tt <= DASH_HORIZON_MS; tt += 5.f) {
+                        float P[3]; bool done = false;
+                        if (!PyDash::pos_at(hu.dash, tt, P, done)) break;
+                        bool in = zone_test(P, bi.pos, f);
+                        if (in && pl.t_in < 0.f) pl.t_in = tt;
+                        if (!in && pl.t_in >= 0.f) { pl.t_out = tt; break; }
+                        if (done) { pl.stays = in; break; }
+                    }
+                    pl.w = net_w();
+                    // 日志只在第一次算出来、或进区时刻变了 50ms 以上时打(红蝶每轮重算)
+                    const bool changed = hu.dash.target_ok && (!pl.logged || (pl.t_in >= 0.f) != (pl.logged_t_in >= 0.f)
+                                                               || fabsf(pl.t_in - pl.logged_t_in) > 50.f);
+                    if (changed) {
+                        pl.logged = true; pl.logged_t_in = pl.t_in;
+                        if (pl.t_in >= 0.f)
+                            printf("[冲刺] 预测 %s 板子=0x%llx 进区=%.0fms %s%.0fms W=%.0f(延迟%.0f+C%.0f) 余量=%d 计划=看到后%.0fms 离我%.1f\n",
+                                   PyDash::kind_name(hu.dash.kind), (unsigned long long)o, pl.t_in, pl.stays ? "停在区里" : "出区=",
+                                   pl.stays ? 0.f : pl.t_out, pl.w, net_rtt(), net_c(), dash_margin_ms,
+                                   pl.t_in - pl.w - dash_margin_ms, hdist(S, bi.pos));
+                        else
+                            printf("[冲刺] 预测 %s 板子=0x%llx 路线不经过砸中区\n", PyDash::kind_name(hu.dash.kind), (unsigned long long)o);
+                        fflush(stdout);
+                    }
+                    if (!hu.dash.target_ok) pl.computed = false;         // 目标还没读到：下一轮再算
+                }
+                if (!pl.entered && zone_test(hu.H, bi.pos, f)) {        // 对照：他实际什么时候进的区(我们画面上)
+                    pl.entered = true;
+                    printf("[冲刺] 实际进区 %s 板子=0x%llx 看到后%lldms(预测%.0f，画面比服务端晚约半个延迟)\n",
+                           PyDash::kind_name(hu.dash.kind), (unsigned long long)o, (long long)(t - hu.dash.seen_ms), pl.t_in);
+                    fflush(stdout);
+                }
+                if (pl.t_in < 0.f) continue;
+                const float since = (float)(t - hu.dash.seen_ms);
+                const float tap_at = pl.t_in - pl.w - dash_margin_ms;
+                const bool too_late = !pl.stays && pl.t_out >= 0.f && since > pl.t_out - pl.w - 33.f;
+                if (too_late) {
+                    if (!pl.late_logged) { pl.late_logged = true; printf("[冲刺] 来不及 %s 板子=0x%llx 看到后%.0fms 出区=%.0f W=%.0f\n",
+                                                                         PyDash::kind_name(hu.dash.kind), (unsigned long long)o, since, pl.t_out, pl.w); fflush(stdout); }
+                    continue;
+                }
+                const float d = hdist(S, bi.pos);
+                if (since >= tap_at) {
+                    if (d < db_d) { db_d = d; db = o; db_kind = hu.dash.kind; db_since = since; db_plan = pl; }
+                } else if (tap_at - since < db_wait) {
+                    db_wait = tap_at - since; db_wait_kind = hu.dash.kind;
                 }
             }
             if (hit || hit_pred) {
@@ -676,7 +802,7 @@ static void thread_main()
         }
         for (int i = 0; i < g_rect_n[w]; i++) g_rects[w][i].candidate = best != 0 && g_rects[w][i].obj == best;
         // 另一个监管已经按原逻辑命中时听原逻辑的。绿框只在真会接管时画：按钮是放板、没点过、不在冷却
-        if (best != 0 || !enabled) sb = 0;
+        if (best != 0 || db != 0 || db_wait < 1e29f || !enabled) sb = 0;   // 技能分支在排队/到点时不走僵直补砸
         if (sb && g_btn_st == ALPHA_PUT_PANEL && sb != last_board && !(last_tap_ms && t - last_tap_ms < MIN_TAP_INTERVAL_MS)) {
             const BoardInfo &bi = infos[sb];
             RangeRect &r = g_rects[w][g_rect_n[w] < MAX_RECTS ? g_rect_n[w]++ : MAX_RECTS - 1];
@@ -699,6 +825,16 @@ static void thread_main()
                 g_confirmed++;
                 printf("[盖板] 板子状态已变化 obj=0x%llx Python=%d(%s) 用时=%lldms\n",
                        (unsigned long long)pending, pst, PyPanel::state_name(pst), (long long)(t - pending_ms));
+                // 延迟自适配：用时 ≈ 延迟 + C ⇒ C 样本 = 用时 − 点击时的延迟
+                if (pending_net >= 0.f) {
+                    float c = (float)(t - pending_ms) - pending_net;
+                    if (c >= 0.f && c <= 400.f) {
+                        g_c_samples[g_c_pos] = c; g_c_pos = (g_c_pos + 1) % 15; if (g_c_n < 15) g_c_n++;
+                        printf("[延迟] 样本 用时=%lldms 当时延迟=%.0fms C=%.0f → 中位C=%.0f(样本%d) 现在W=%.0f\n",
+                               (long long)(t - pending_ms), pending_net, c, net_c(), g_c_n, net_w());
+                    }
+                }
+                fflush(stdout);
                 pending = 0;
             } else if (t - pending_ms > 3000) {
                 pending = 0;                                         // 3 秒没倒，不再跟踪
@@ -715,6 +851,16 @@ static void thread_main()
         }
         if (near_n == 0)       { snprintf(g_status, sizeof(g_status), T("附近没有板子(板子%d)", "no pallet nearby (pallets %d)"), nb); last_board = 0; continue; }
         if (standing_n == 0)   { snprintf(g_status, sizeof(g_status), "%s", T("附近没有立着的板子", "no standing pallet nearby")); }
+
+        bool from_dash = false;
+        if (best == 0 && db) {
+            best = db;
+            from_dash = true;
+        } else if (best == 0 && db_wait < 1e29f) {                   // 红蝶/鹿头 路线会进区，还没到点
+            last_candidate_ms = t;
+            snprintf(g_status, sizeof(g_status), T("%s，%.0fms 后砸", "%s, tapping in %.0fms"), PyDash::kind_label(db_wait_kind), db_wait);
+            continue;
+        }
 
         bool from_stiff = false;
         if (best == 0 && sb) {
@@ -762,13 +908,18 @@ static void thread_main()
             last_board = best;
             pending = best;
             pending_ms = t;
+            pending_net = g_net_ms;
         } else {
             g_tap_fail++;
         }
         snprintf(g_last_result, sizeof(g_last_result), T("auto %s (%.0f,%.0f) %dms 板子=0x%llx%s%s %.1fm/s", "auto %s (%.0f,%.0f) %dms pallet=0x%llx%s%s %.1fm/s"),
                  Touch::InjectResultText(r), tx, ty, hold, (unsigned long long)best, any_circle ? T(" 圆形", " circle") : "",
-                 from_stiff ? T(" 僵直", " stiff") : best_pred ? T(" 预判", " predicted") : "", hs[nearest].mps);
+                 from_dash ? (db_kind == PyDash::CHAIN ? T(" 鹿头", " Bane") : T(" 红蝶", " Red Butterfly"))
+                 : from_stiff ? T(" 僵直", " stiff") : best_pred ? T(" 预判", " predicted") : "", hs[nearest].mps);
         if (from_stiff) printf("[僵直] 砸板 预计剩余=%.0fms 提前量=%d\n", sb_remain, stiff_lead_ms);
+        if (from_dash) printf("[冲刺] 砸板 %s 看到后%.0fms 预测进区=%.0f %s%.0f W=%.0f(延迟%.0f+C%.0f) 余量=%d\n",
+                              PyDash::kind_name(db_kind), db_since, db_plan.t_in, db_plan.stays ? "停在区里" : "出区=",
+                              db_plan.stays ? 0.f : db_plan.t_out, db_plan.w, net_rtt(), net_c(), dash_margin_ms);
         printf("[盖板] %s 半宽=%.1f 随机=%d\n", g_last_result, g_half_wid, (int)random_width);
         fflush(stdout);
         if (random_width) g_half_wid = pick_random_half_width(rng);

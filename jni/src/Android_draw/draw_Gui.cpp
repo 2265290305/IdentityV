@@ -266,7 +266,8 @@ static const CfgItem CFG_ITEMS[] = {
     {"pallet_touch_y", CFG_FLOAT, &AutoPallet::touch_y},          {"pallet_hold_ms", CFG_INT, &AutoPallet::hold_ms},
     {"pallet_jitter_px", CFG_INT, &AutoPallet::jitter_px},        {"pallet_jitter_ms", CFG_INT, &AutoPallet::jitter_ms},
     {"pallet_predict", CFG_BOOL, &AutoPallet::predict_fast},      {"pallet_predict_mps", CFG_FLOAT, &AutoPallet::fast_mps},
-    {"pallet_lead_ms", CFG_INT, &AutoPallet::lead_ms},
+    {"pallet_lead_ms", CFG_INT, &AutoPallet::lead_ms},            // 上面三个是封存的旧预判，键保留(旧配置照读)
+    {"pallet_dash", CFG_BOOL, &AutoPallet::dash_on},              {"pallet_dash_margin", CFG_INT, &AutoPallet::dash_margin_ms},
     {"pallet_stiff", CFG_BOOL, &AutoPallet::stiff_on},            {"pallet_stiff_lead", CFG_INT, &AutoPallet::stiff_lead_ms},
     {"pallet_width", CFG_FLOAT, &AutoPallet::width},              {"pallet_random", CFG_BOOL, &AutoPallet::random_width},
     {"pallet_width_lo", CFG_FLOAT, &AutoPallet::width_lo},        {"pallet_width_hi", CFG_FLOAT, &AutoPallet::width_hi},
@@ -4960,14 +4961,18 @@ void Layout_tick_UI(bool *main_thread_flag) {
                                    AutoPallet::WIDTH_MIN, AutoPallet::WIDTH_MAX, "%.1f");
                 if (AutoPallet::width_lo > AutoPallet::width_hi) AutoPallet::width_hi = AutoPallet::width_lo;   // 拖下限越过上限时上限跟着走
             }
-            // 快速监管预判：实测速度 > 门槛时把监管位置往前推「提前量」再判(多数监管配表移速 4.54~4.71 m/s)
+#if AUTOPALLET_LEGACY_PREDICT
+            // 快速监管预判(2026-11-28 封存，见 AutoPallet.h AUTOPALLET_LEGACY_PREDICT)
             ImGui::Checkbox(T("快速监管预判##pallet_pred", "Predict fast hunters##pallet_pred"), &AutoPallet::predict_fast);
-            help_marker("监管实测速度超过门槛时，按「提前量」把它的位置往前推再判断(多数监管正常移速 4.5~4.7 m/s)",
-                        "When a hunter moves faster than the threshold, project it forward by Lead before checking (normal speed is 4.5-4.7 m/s)");
             if (AutoPallet::predict_fast) {
                 ImGui::SliderFloat(T("预判速度门槛(m/s)##pallet_pv", "Predict speed (m/s)##pallet_pv"), &AutoPallet::fast_mps, 4.0f, 10.0f, "%.1f");
                 ImGui::SliderInt(T("提前量(ms)##pallet_lead", "Lead (ms)##pallet_lead"), &AutoPallet::lead_ms, 40, 800);
             }
+#endif
+            // 红蝶/鹿头 技能预判：看到刹那生灭 / 钩墙起飞就按游戏规则算他何时进砸中区，按当前延迟提前点
+            ImGui::Checkbox(T("红蝶/鹿头 技能预判##pallet_dash", "Red Butterfly / Bane skill predict##pallet_dash"), &AutoPallet::dash_on);
+            help_marker("红蝶刹那生灭、鹿头钩墙飞行时，按技能路线算出他什么时候经过板子，按当前网络延迟提前放板。余量和延迟在「详细设置」里",
+                        "For Red Butterfly's dash and Bane's chain fly, compute when the path crosses the pallet and tap ahead by the current network delay. Margin and delay are in Settings");
 
             ImGui::Checkbox(T("僵直补砸##pallet_stiff", "Wait out hunter recovery##pallet_stiff"), &AutoPallet::stiff_on);
             help_marker("监管在空刀后摇/擦刀/眩晕/小丑冲刺收尾时，只要在完整砸中区里就拖到僵直快结束才砸。会接管时板子框变绿并倒计时",
@@ -5207,6 +5212,14 @@ static void draw_settings_window()
         help_marker("自动点击落在触摸点周围这么多像素内的随机位置(测试点击不随机)",
                     "Auto taps land randomly within this many pixels of the touch point (test tap is exact)");
         ImGui::SliderInt(T("时长随机(±ms)##pallet_jms", "Hold jitter (ms)##pallet_jms"), &AutoPallet::jitter_ms, 0, 30);
+        ImGui::SliderInt(T("红蝶/鹿头 余量(ms)##pallet_dm", "Skill predict margin (ms)##pallet_dm"), &AutoPallet::dash_margin_ms, 0, 300);
+        help_marker("让板子在他进区前多少毫秒开始倒。点早了有游戏 1.1 秒检测窗兜着，点晚就穿过去了，宁大勿小",
+                    "How long before he enters the zone the pallet should start falling. Early is covered by the game's 1.1 s check window; late means he passes through");
+        if (AutoPallet::g_net_ms >= 0.f)
+            ImTextT("延迟 %.0fms + 开销 %.0fms(样本%d) = 提前 %.0fms", "Ping %.0fms + overhead %.0fms (%d samples) = lead %.0fms",
+                    AutoPallet::g_net_ms, AutoPallet::net_c(), AutoPallet::net_c_samples(), AutoPallet::net_w());
+        else
+            ImGui::TextDisabled(T("延迟: 局内才读得到(暂按 %.0fms 算)", "Ping: only readable in a match (using %.0fms)"), AutoPallet::net_w());
         ImGui::TextDisabled("Python板子: %s", PyPanel::status_text());
         ImTextT("状态: %s", "Status: %s", AutoPallet::status_text());
         ImTextT("点击 成功%d 失败%d  确认放下%d", "Tap ok%d fail%d confirmed%d",

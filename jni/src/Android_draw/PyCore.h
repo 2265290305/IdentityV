@@ -510,6 +510,7 @@ inline bool read_room_hunter_count(int &out, const char *&why, int *pids = nullp
 struct InterButton {
     int64_t alpha_st = -1;      // -1 = 没读到
     int64_t tgt_uid  = -1;      // -1 = 没读到 / 不是 int(None 等)
+    float   net_ms   = -1.f;    // cur_net_delay：局内左上角显示的延迟(ms，UIDeviceStatus 混入 UIBattle，update_net_delay 写)；-1 = 没读到。人机局恒 16
 };
 inline bool read_inter_button(InterButton &out, const char *&why)
 {
@@ -539,6 +540,9 @@ inline bool read_inter_button(InterButton &out, const char *&why)
     if (!read_int(get_attr(bd, is), out.alpha_st)) { out.alpha_st = -1; why = T("cbtn_alpha_st 不是 int", "cbtn_alpha_st is not int"); return false; }
     int64_t it = find_key(bd, "cbtn_tgt_uid", h_uid);
     if (it >= 0) { h_uid = it; if (!read_int(get_attr(bd, it), out.tgt_uid)) out.tgt_uid = -1; }
+    static thread_local int64_t h_net = -1;
+    int64_t inet = find_key(bd, "cur_net_delay", h_net);
+    if (inet >= 0) { h_net = inet; float ms = 0.f; if (read_number(get_attr(bd, inet), ms, 0.0, 5000.0)) out.net_ms = ms; }
     why = "";
     return true;
 }
