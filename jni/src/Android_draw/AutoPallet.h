@@ -114,8 +114,10 @@ static int   dash_margin_ms = 60;
 
 // ---- 延迟自适配：W = 看到远端状态 → 服务端收到我们的放板并开始检查 ≈ RTT + C ----
 // RTT = 游戏自己测的 cur_net_delay(左上角那个数，每 2 秒 ping 一次)；C = 本地/服务端处理开销，每次自动点击后用
-// 「点击 → Python 看到板子状态变化」的用时 T 反推 C = T − 当时的 RTT，取最近 15 次中位数。样本不足 3 个用默认值
-static const float NET_RTT_DEFAULT = 80.f, NET_C_DEFAULT = 100.f;
+// 「点击 → Python 看到板子状态变化」的用时 T 反推 C = T − 当时的 RTT，取最近 15 次中位数。样本不足 3 个用默认值。
+// cur_net_delay 只有游戏调了 UIDeviceStatus.update_net_delay 才有(训练局/人机局实测读不到) → 按 0 算，整个 T 都记进 C；
+// 默认 C = 180：11-24、11-28 两轮实测「用时」167~207ms
+static const float NET_RTT_DEFAULT = 0.f, NET_C_DEFAULT = 180.f;
 static float g_net_ms = -1.f;                 // 最近读到的游戏延迟，-1 = 没读到
 static float g_c_samples[15];
 static int   g_c_n = 0, g_c_pos = 0;
@@ -826,7 +828,8 @@ static void thread_main()
                 printf("[盖板] 板子状态已变化 obj=0x%llx Python=%d(%s) 用时=%lldms\n",
                        (unsigned long long)pending, pst, PyPanel::state_name(pst), (long long)(t - pending_ms));
                 // 延迟自适配：用时 ≈ 延迟 + C ⇒ C 样本 = 用时 − 点击时的延迟
-                if (pending_net >= 0.f) {
+                {   // 点击时延迟读不到按 0(跟 net_rtt() 的默认一致)，整个用时都记进 C
+                    if (pending_net < 0.f) pending_net = NET_RTT_DEFAULT;
                     float c = (float)(t - pending_ms) - pending_net;
                     if (c >= 0.f && c <= 400.f) {
                         g_c_samples[g_c_pos] = c; g_c_pos = (g_c_pos + 1) % 15; if (g_c_n < 15) g_c_n++;

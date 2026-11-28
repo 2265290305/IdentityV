@@ -57,6 +57,7 @@ struct Event {
     int     target_src = 0;    // 1 st_params  2 技能对象  3 我自己
     int64_t target_uid = -1;
     bool    moved_logged = false;
+    bool    why_logged = false;   // 重试 100ms 后还读不到，再记一次原因
 };
 
 struct Track {
@@ -110,19 +111,46 @@ static bool read_vec_pos(uint64_t vo, float out[3])   // math3d.vector -> {X, Y,
     return true;
 }
 
+// 目标读不到时卡在哪一步(日志用)
+static char g_why[192] = "";
+static void set_why(const char *s) { snprintf(g_why, sizeof(g_why), "%s", s); }
+
+// 对象的类型名(tp_name，类型对象 +0x18)，日志用
+static void type_name(uint64_t o, char *out, size_t cap)
+{
+    out[0] = 0;
+    uint64_t tp = PyCore::is_obj(o) ? (getPtr64(o + 8) & 0x00FFFFFFFFFFFFFFULL) : 0;
+    uint64_t np = PyCore::is_obj(tp) ? getPtr64(tp + 0x18) : 0;
+    if (np && vm_readv(np, out, cap - 1)) out[cap - 1] = 0; else snprintf(out, cap, "?");
+    for (size_t i = 0; i < cap && out[i]; i++) if ((unsigned char)out[i] < 0x20 || (unsigned char)out[i] > 0x7e) { out[i] = 0; break; }
+}
+
+// st_params 的全部键名(日志用)
+static void dict_keys(const PyCore::Dict &p, char *out, size_t cap)
+{
+    size_t n = 0; out[0] = 0;
+    for (int64_t i = 0; i < p.n_entries && n + 2 < cap; i++) {
+        char k[40];
+        if (!PyCore::read_str(getPtr64(PyCore::key_slot(p, i)), k, sizeof(k))) continue;
+        n += snprintf(out + n, cap - n, "%s%s", n ? "," : "", k);
+    }
+}
+
 // unit.skill_mgr.skill_dict[skill]
 static uint64_t skill_obj(uint64_t inst, int skill)
 {
     static int64_t i_mgr = -1, i_dict = -1;
     PyCore::InstView v, mv;
     bool ok = false;
-    if (!PyCore::inst_view(inst, v)) return 0;
+    if (!PyCore::inst_view(inst, v)) { set_why("监管实例读不到"); return 0; }
     uint64_t mgr = PyCore::inst_attr(v, i_mgr, "skill_mgr", ok);
-    if (!ok || !PyCore::inst_view(mgr, mv)) return 0;
+    if (!ok) { set_why("监管上没有 skill_mgr"); return 0; }
+    if (!PyCore::inst_view(mgr, mv)) { set_why("skill_mgr 的属性表读不到"); return 0; }
     uint64_t sd = PyCore::inst_attr(mv, i_dict, "skill_dict", ok);
-    if (!ok) return 0;
+    if (!ok) { set_why("skill_mgr 上没有 skill_dict"); return 0; }
     uint64_t so = PyCore::get_type_list(sd, skill);
-    return PyCore::is_obj(so) ? so : 0;
+    if (!PyCore::is_obj(so)) { set_why("skill_dict 里没有这个技能"); return 0; }
+    return so;
 }
 
 static bool chain_target(uint64_t inst, int skill, const PyCore::Dict *p, Event &e)
@@ -135,9 +163,14 @@ static bool chain_target(uint64_t inst, int skill, const PyCore::Dict *p, Event 
     PyCore::InstView sv;
     bool ok = false;
     uint64_t so = skill_obj(inst, skill);
-    if (!so || !PyCore::inst_view(so, sv)) return false;
+    if (!so) return false;
+    if (!PyCore::inst_view(so, sv)) { set_why("技能对象的属性表读不到"); return false; }
     uint64_t hp = PyCore::inst_attr(sv, i_hp, "hit_pos", ok);
-    if (ok && read_vec_pos(hp, e.target)) { e.target_src = 2; return true; }
+    if (!ok) { set_why("技能对象上没有 hit_pos"); return false; }
+    if (read_vec_pos(hp, e.target)) { e.target_src = 2; return true; }
+    if (read_seq3(PyCore::inst_value_slot(sv, i_hp), e.target)) { e.target_src = 2; return true; }   // 万一存的是 tuple
+    char tn[48]; type_name(hp, tn, sizeof(tn));
+    snprintf(g_why, sizeof(g_why), "技能对象 hit_pos 类型=%s 读不成坐标(vector 类型锁定=%d)", tn, (int)(PySelf::g_pos_type.load() != 0));
     return false;
 }
 
@@ -153,15 +186,32 @@ static bool butterfly_target(uint64_t inst, int skill, const PyCore::Dict *p, co
         e.target_src = 3;
         return true;
     }
-    static int64_t i_tg = -1, i_pos = -1;
+    static int64_t i_tg = -1, i_tuid = -1, i_pos = -1;
     PyCore::InstView sv, tv;
     bool ok = false;
     uint64_t so = skill_obj(inst, skill);
-    if (!so || !PyCore::inst_view(so, sv)) return false;
+    if (!so) return false;
+    if (!PyCore::inst_view(so, sv)) { set_why("技能对象的属性表读不到"); return false; }
     uint64_t tg = PyCore::inst_attr(sv, i_tg, "_target", ok);
-    if (!ok || !PyCore::inst_view(tg, tv)) return false;
+    if (!ok) { set_why("技能对象上没有 _target"); return false; }
+    if (!PyCore::inst_view(tg, tv)) { char tn[48]; type_name(tg, tn, sizeof(tn)); snprintf(g_why, sizeof(g_why), "_target 属性表读不到(类型=%s)", tn); return false; }
+    if (e.target_uid < 0) {                               // 顺便拿目标 uid：是我就用我的位置(更准)
+        int64_t uid = 0;
+        uint64_t uo = PyCore::inst_attr(tv, i_tuid, "uid", ok);
+        if (ok && PyCore::read_int(uo, uid)) {
+            e.target_uid = uid;
+            if (self_uid > 0 && uid == self_uid && self_pos) {
+                e.target[0] = self_pos[0]; e.target[1] = self_pos[1]; e.target[2] = self_pos[2];
+                e.target_src = 3;
+                return true;
+            }
+        }
+    }
     uint64_t pos = PyCore::inst_attr(tv, i_pos, "position", ok);
-    if (ok && read_vec_pos(pos, e.target)) { e.target_src = 2; return true; }
+    if (!ok) { set_why("_target 上没有 position"); return false; }
+    if (read_vec_pos(pos, e.target)) { e.target_src = 2; return true; }
+    char tn[48]; type_name(pos, tn, sizeof(tn));
+    snprintf(g_why, sizeof(g_why), "_target.position 类型=%s 读不成坐标", tn);
     return false;
 }
 
@@ -230,15 +280,21 @@ static Event update(uint64_t inst, int64_t now, const float *H, const float *sel
         Event &e = k.ev;
         e.kind = kind; e.skill = (int)skill; e.seen_ms = now; e.fresh = fresh;
         if (H) { e.start[0] = H[0]; e.start[1] = H[1]; e.start[2] = H[2]; e.start_ok = true; }
+        g_why[0] = 0;
         e.target_ok = kind == CHAIN ? chain_target(inst, e.skill, &p, e) : butterfly_target(inst, e.skill, &p, self_pos, self_uid, e);
         printf("[冲刺] 开始 %s 技能=%d 看到开头=%d 监管=(%.1f,%.1f,%.1f) 目标%s=(%.1f,%.1f,%.1f) 来源=%d 目标uid=%lld 我uid=%lld\n",
                kind_name(kind), e.skill, (int)fresh, e.start[0], e.start[1], e.start[2], e.target_ok ? "" : "(读不到)",
                e.target[0], e.target[1], e.target[2], e.target_src, (long long)e.target_uid, (long long)self_uid);
+        if (!e.target_ok) {
+            char keys[256]; dict_keys(p, keys, sizeof(keys));
+            printf("[冲刺]   读不到原因: %s ；st_params 键: %s\n", g_why[0] ? g_why : "-", keys);
+        }
         fflush(stdout);
         return e;
     }
     k.ok_ms = now;
     Event &e = k.ev;
+    g_why[0] = 0;
     if (e.kind == BUTTERFLY) {                            // 目标在动：每轮刷新
         PyCore::Dict *pp = e.target_uid < 0 && read_params() ? &p : nullptr;
         float old[3] = {e.target[0], e.target[1], e.target[2]};
@@ -254,6 +310,11 @@ static Event update(uint64_t inst, int64_t now, const float *H, const float *sel
             printf("[冲刺] 补读到钩中点 来源=%d (%.1f,%.1f,%.1f) 晚了%lldms\n", e.target_src, e.target[0], e.target[1], e.target[2], (long long)(now - e.seen_ms));
             fflush(stdout);
         }
+    }
+    if (e.kind != NONE && !e.target_ok && !e.why_logged && now - e.seen_ms > 100) {
+        e.why_logged = true;
+        printf("[冲刺]   100ms 后仍读不到目标: %s\n", g_why[0] ? g_why : "-");
+        fflush(stdout);
     }
     return e;
 }
