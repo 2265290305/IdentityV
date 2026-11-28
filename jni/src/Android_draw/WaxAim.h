@@ -265,15 +265,15 @@ static char g_col_status[96] = "";
 
 template <class T> static inline T pak_rd(const unsigned char *p) { T v; memcpy(&v, p, sizeof(T)); return v; }
 
-static bool load_col(int scene)
+static bool load_col_into(ColMesh &M, int scene, char *status_out, size_t status_cap)
 {
-    g_col = ColMesh();
-    g_col.scene = scene;
+    M = ColMesh();
+    M.scene = scene;
     const unsigned char *P = g_wax_col_pak;
     const size_t N = (size_t)(g_wax_col_pak_end - g_wax_col_pak);
     auto fail = [&](const char *zh, const char *en) {
-        g_col = ColMesh(); g_col.scene = scene;
-        snprintf(g_col_status, sizeof(g_col_status), T(zh, en), scene);
+        M = ColMesh(); M.scene = scene;
+        snprintf(status_out, status_cap, T(zh, en), scene);
         return false;
     };
     if (N < 20 || memcmp(P, "WPAK", 4) != 0 || pak_rd<uint32_t>(P + 4) != 1) return fail("场景%d：碰撞资源包损坏", "scene %d: collision pack corrupt");
@@ -300,82 +300,82 @@ static bool load_col(int scene)
     if (uncompress(raw.data(), &rl, P + off, csize) != Z_OK || rl != raw.size()) return fail("场景%d：碰撞数据解压失败", "scene %d: collision inflate failed");
 
     const uint32_t total = ntri + ex_n;
-    g_col.tri.resize((size_t)total * 9);
+    M.tri.resize((size_t)total * 9);
     const unsigned char *qv = raw.data(), *ix = raw.data() + (size_t)nvert * 6;
     for (uint32_t i = 0; i < ntri; i++) {
-        float *t = &g_col.tri[(size_t)i * 9];
+        float *t = &M.tri[(size_t)i * 9];
         for (int k = 0; k < 3; k++) {
             uint32_t vi = pak_rd<uint32_t>(ix + ((size_t)i * 3 + k) * 4);
             if (vi >= nvert) return fail("场景%d：碰撞资源包损坏", "scene %d: collision pack corrupt");
             for (int a = 0; a < 3; a++) t[k * 3 + a] = mn[a] + (float)pak_rd<uint16_t>(qv + (size_t)vi * 6 + a * 2) * st[a];
         }
     }
-    memcpy(&g_col.tri[(size_t)ntri * 9], P + extra_tab + (size_t)ex_first * 36, (size_t)ex_n * 36);   // 服务端空气墙
+    memcpy(&M.tri[(size_t)ntri * 9], P + extra_tab + (size_t)ex_first * 36, (size_t)ex_n * 36);   // 服务端空气墙
 
     // 三角形包围盒 + XZ 均匀网格(16 单位一格)，两遍：先数每格多少个，再填
-    g_col.tb.resize((size_t)total * 6);
+    M.tb.resize((size_t)total * 6);
     float lo_x = 1e30f, hi_x = -1e30f, lo_z = 1e30f, hi_z = -1e30f;
     for (uint32_t i = 0; i < total; i++) {
-        const float *t = &g_col.tri[(size_t)i * 9];
-        float *b = &g_col.tb[(size_t)i * 6];
+        const float *t = &M.tri[(size_t)i * 9];
+        float *b = &M.tb[(size_t)i * 6];
         b[0] = fminf(t[0], fminf(t[3], t[6])); b[1] = fmaxf(t[0], fmaxf(t[3], t[6]));
         b[2] = fminf(t[1], fminf(t[4], t[7])); b[3] = fmaxf(t[1], fmaxf(t[4], t[7]));
         b[4] = fminf(t[2], fminf(t[5], t[8])); b[5] = fmaxf(t[2], fmaxf(t[5], t[8]));
         lo_x = fminf(lo_x, b[0]); hi_x = fmaxf(hi_x, b[1]); lo_z = fminf(lo_z, b[4]); hi_z = fmaxf(hi_z, b[5]);
     }
-    g_col.minx = lo_x; g_col.minz = lo_z;
-    g_col.gw = (uint32_t)((hi_x - lo_x) / g_col.cell) + 1;
-    g_col.gh = (uint32_t)((hi_z - lo_z) / g_col.cell) + 1;
-    if ((uint64_t)g_col.gw * g_col.gh > 4000000) return fail("场景%d：地图范围异常", "scene %d: map bounds abnormal");
-    g_col.start.assign((size_t)g_col.gw * g_col.gh + 1, 0);
+    M.minx = lo_x; M.minz = lo_z;
+    M.gw = (uint32_t)((hi_x - lo_x) / M.cell) + 1;
+    M.gh = (uint32_t)((hi_z - lo_z) / M.cell) + 1;
+    if ((uint64_t)M.gw * M.gh > 4000000) return fail("场景%d：地图范围异常", "scene %d: map bounds abnormal");
+    M.start.assign((size_t)M.gw * M.gh + 1, 0);
     auto cells = [&](uint32_t i, uint32_t &x0, uint32_t &x1, uint32_t &z0, uint32_t &z1) {
-        const float *b = &g_col.tb[(size_t)i * 6];
-        x0 = (uint32_t)((b[0] - lo_x) / g_col.cell); x1 = (uint32_t)((b[1] - lo_x) / g_col.cell);
-        z0 = (uint32_t)((b[4] - lo_z) / g_col.cell); z1 = (uint32_t)((b[5] - lo_z) / g_col.cell);
-        if (x1 >= g_col.gw) x1 = g_col.gw - 1;
-        if (z1 >= g_col.gh) z1 = g_col.gh - 1;
+        const float *b = &M.tb[(size_t)i * 6];
+        x0 = (uint32_t)((b[0] - lo_x) / M.cell); x1 = (uint32_t)((b[1] - lo_x) / M.cell);
+        z0 = (uint32_t)((b[4] - lo_z) / M.cell); z1 = (uint32_t)((b[5] - lo_z) / M.cell);
+        if (x1 >= M.gw) x1 = M.gw - 1;
+        if (z1 >= M.gh) z1 = M.gh - 1;
     };
     for (uint32_t i = 0; i < total; i++) {
         uint32_t x0, x1, z0, z1; cells(i, x0, x1, z0, z1);
-        for (uint32_t z = z0; z <= z1; z++) for (uint32_t x = x0; x <= x1; x++) g_col.start[z * g_col.gw + x + 1]++;
+        for (uint32_t z = z0; z <= z1; z++) for (uint32_t x = x0; x <= x1; x++) M.start[z * M.gw + x + 1]++;
     }
-    for (size_t c = 1; c < g_col.start.size(); c++) g_col.start[c] += g_col.start[c - 1];
-    g_col.idx.resize(g_col.start.back());
-    std::vector<uint32_t> fillp(g_col.start.begin(), g_col.start.end() - 1);
+    for (size_t c = 1; c < M.start.size(); c++) M.start[c] += M.start[c - 1];
+    M.idx.resize(M.start.back());
+    std::vector<uint32_t> fillp(M.start.begin(), M.start.end() - 1);
     for (uint32_t i = 0; i < total; i++) {
         uint32_t x0, x1, z0, z1; cells(i, x0, x1, z0, z1);
-        for (uint32_t z = z0; z <= z1; z++) for (uint32_t x = x0; x <= x1; x++) g_col.idx[fillp[z * g_col.gw + x]++] = i;
+        for (uint32_t z = z0; z <= z1; z++) for (uint32_t x = x0; x <= x1; x++) M.idx[fillp[z * M.gw + x]++] = i;
     }
-    g_col.mark.assign(total, 0);
-    g_col.ok = true;
-    snprintf(g_col_status, sizeof(g_col_status), T("场景%d %u 三角", "scene %d %u tris"), scene, total);
+    M.mark.assign(total, 0);
+    M.ok = true;
+    snprintf(status_out, status_cap, T("场景%d %u 三角", "scene %d %u tris"), scene, total);
     return true;
 }
 
 // 线段 p->q(半径 r 的球扫)第一次碰到静态场景的参数 t(按 4 段细分，0/0.25/0.5/0.75)，没碰到返回 -1
-static float scene_hit(const float *p, const float *q, float r)
+static float scene_hit_in(ColMesh &M, const float *p, const float *q, float r)
 {
-    if (!g_col.ok) return -1;
+    if (!M.ok) return -1;
     const int SUB = 4;
     float best = -1;
     float lo[3], hi[3];
     for (int k = 0; k < 3; k++) { lo[k] = fminf(p[k], q[k]) - r; hi[k] = fmaxf(p[k], q[k]) + r; }
-    int x0 = (int)floorf((lo[0] - g_col.minx) / g_col.cell), x1 = (int)floorf((hi[0] - g_col.minx) / g_col.cell);
-    int z0 = (int)floorf((lo[2] - g_col.minz) / g_col.cell), z1 = (int)floorf((hi[2] - g_col.minz) / g_col.cell);
-    if (x1 < 0 || z1 < 0 || x0 >= (int)g_col.gw || z0 >= (int)g_col.gh) return -1;
+    int x0 = (int)floorf((lo[0] - M.minx) / M.cell), x1 = (int)floorf((hi[0] - M.minx) / M.cell);
+    int z0 = (int)floorf((lo[2] - M.minz) / M.cell), z1 = (int)floorf((hi[2] - M.minz) / M.cell);
+    if (x1 < 0 || z1 < 0 || x0 >= (int)M.gw || z0 >= (int)M.gh) return -1;
     x0 = x0 < 0 ? 0 : x0; z0 = z0 < 0 ? 0 : z0;
-    x1 = x1 >= (int)g_col.gw ? (int)g_col.gw - 1 : x1; z1 = z1 >= (int)g_col.gh ? (int)g_col.gh - 1 : z1;
-    if (++g_col.stamp == 0) { std::fill(g_col.mark.begin(), g_col.mark.end(), 0); g_col.stamp = 1; }
+    x1 = x1 >= (int)M.gw ? (int)M.gw - 1 : x1; z1 = z1 >= (int)M.gh ? (int)M.gh - 1 : z1;
+    if (++M.stamp == 0) { std::fill(M.mark.begin(), M.mark.end(), 0); M.stamp = 1; }
     for (int gz = z0; gz <= z1; gz++)
         for (int gx = x0; gx <= x1; gx++) {
-            uint32_t ci = (uint32_t)gz * g_col.gw + gx;
-            for (uint32_t j = g_col.start[ci]; j < g_col.start[ci + 1]; j++) {
-                uint32_t ti = g_col.idx[j];
-                if (g_col.mark[ti] == g_col.stamp) continue;
-                g_col.mark[ti] = g_col.stamp;
-                const float *b = &g_col.tb[(size_t)ti * 6];
+            uint32_t ci = (uint32_t)gz * M.gw + gx;
+            for (uint32_t j = M.start[ci]; j < M.start[ci + 1]; j++) {
+                uint32_t ti = M.idx[j];
+                if (M.mark[ti] == M.stamp) continue;
+                M.mark[ti] = M.stamp;
+                const float *b = &M.tb[(size_t)ti * 6];
                 if (b[1] < lo[0] || b[0] > hi[0] || b[3] < lo[1] || b[2] > hi[1] || b[5] < lo[2] || b[4] > hi[2]) continue;
-                const float *t = &g_col.tri[(size_t)ti * 9];
+                const float *t = &M.tri[(size_t)ti * 9];
                 for (int s = 0; s < SUB; s++) {
                     float ts = (float)s / SUB;
                     if (best >= 0 && ts >= best) break;
@@ -387,6 +387,11 @@ static float scene_hit(const float *p, const float *q, float r)
         }
     return best;
 }
+
+
+// 蜡像师线程自己的那份(其它线程要用碰撞就自己建一个 ColMesh，见 PyDash.h：mark/stamp 不是线程安全的)
+static bool load_col(int scene) { return load_col_into(g_col, scene, g_col_status, sizeof(g_col_status)); }
+static float scene_hit(const float *p, const float *q, float r) { return scene_hit_in(g_col, p, q, r); }
 
 // ---------------- 场上数据(线程内) ----------------
 struct Gen { uint64_t obj; float pos[3]; float zx, zz; bool indoor; float progress; Box box[2]; };

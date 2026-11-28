@@ -548,7 +548,7 @@ static void thread_main()
             h.inst = tgs[i].inst;
             h.dash = PyDash::Event();
             if (enabled && dash_on) {                                // 每轮都跟，才能看到阶段开头
-                h.dash = PyDash::update(tgs[i].inst, t, h.H, S, PySelf::self_uid());
+                h.dash = PyDash::update(tgs[i].inst, bodies[i], t, h.H, S, PySelf::self_uid());
                 PyDash::check_moved(tgs[i].inst, t, h.H);
             }
             // 破轮轮形态不放板：ButcherUnit._recover_broken_wheel 在 broken_wheel 为真时 _change_another_model，
@@ -556,6 +556,8 @@ static void thread_main()
             std::string cn = class_name_of(bodies[i]);
             if (cn.find("polun") != std::string::npos && cn.find("wheel") != std::string::npos
                 && cn.find("dingzi") == std::string::npos) { wheel_form = true; continue; }
+            // 鹿头(模型 dm65_butcher_ll)：出钩预判要当前图的碰撞网格，见到就预载(2 秒查一次场景 id，换图才重载)
+            if (enabled && dash_on && cn.find("butcher_ll") != std::string::npos) PyDash::ensure_mesh();
             // 快速监管预判：速度过门槛才把位置往前推(见 predict_fast 的说明)
             Track &k = track_of(bodies[i], t);
             hunter_track(k, t, h.H);
@@ -563,6 +565,7 @@ static void thread_main()
             h.pred_on = false;
             if (hunter_velocity(k, t, h.vx, h.vy)) {
                 h.mps = sqrtf(h.vx * h.vx + h.vy * h.vy) / dist_scale;
+                if (enabled && dash_on) PyDash::calib_forward(bodies[i], h.vx, h.vy, h.mps);   // 模型朝向正负号自校准(出钩射线用)
 #if AUTOPALLET_LEGACY_PREDICT
                 h.pred_on = predict_fast && h.mps > fast_mps;
 #endif
@@ -736,8 +739,8 @@ static void thread_main()
                 float f[3];
                 if (pi < 0 || !panel_forward(PyPanel::g_list[pi].scene, f)) continue;
                 DashPlan &pl = dash_plan_of(hu.inst, hu.dash.seen_ms, o);
-                // 鹿头路线开头就定了，算一次；红蝶目标在动(求生者在跑)，每轮重算
-                if (!pl.computed || hu.dash.kind == PyDash::BUTTERFLY) {
+                // 鹿头钩墙(1415)路线开头就定了，算一次；红蝶目标在动、出钩时链子跟着朝向走，每轮重算
+                if (!pl.computed || hu.dash.kind != PyDash::CHAIN) {
                     pl.computed = true;
                     pl.t_in = pl.t_out = -1.f; pl.stays = false;
                     for (float tt = 0.f; tt <= DASH_HORIZON_MS; tt += 5.f) {
@@ -917,7 +920,7 @@ static void thread_main()
         }
         snprintf(g_last_result, sizeof(g_last_result), T("auto %s (%.0f,%.0f) %dms 板子=0x%llx%s%s %.1fm/s", "auto %s (%.0f,%.0f) %dms pallet=0x%llx%s%s %.1fm/s"),
                  Touch::InjectResultText(r), tx, ty, hold, (unsigned long long)best, any_circle ? T(" 圆形", " circle") : "",
-                 from_dash ? (db_kind == PyDash::CHAIN ? T(" 鹿头", " Bane") : T(" 红蝶", " Red Butterfly"))
+                 from_dash ? (db_kind == PyDash::BUTTERFLY ? T(" 红蝶", " Red Butterfly") : T(" 鹿头", " Bane"))
                  : from_stiff ? T(" 僵直", " stiff") : best_pred ? T(" 预判", " predicted") : "", hs[nearest].mps);
         if (from_stiff) printf("[僵直] 砸板 预计剩余=%.0fms 提前量=%d\n", sb_remain, stiff_lead_ms);
         if (from_dash) printf("[冲刺] 砸板 %s 看到后%.0fms 预测进区=%.0f %s%.0f W=%.0f(延迟%.0f+C%.0f) 余量=%d\n",
