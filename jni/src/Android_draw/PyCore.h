@@ -134,20 +134,28 @@ inline int64_t find_key_in(const Dict &k, const char *name, int64_t hint)
         if (want && kp == want) return hint;                        // 命中缓存：只花 1 次读
         if (str_equals(kp, name)) { remember_interned(name, kp); return hint; }
     }
-    size_t bytes = (size_t)k.n_entries * k.stride;
+    // 分块整块读(2026-11-29)：原来条目总大小超过缓冲(48KB，约 2000 条)就退回下面的逐条读 + 逐条比字符串，
+    // 而且不用驻留键指针。sys.modules 有几千个模块正好超过 —— game_kernel_dict 每调一次就是几千次驱动读，
+    // 盖板(10ms)/蜡像(16ms)等线程每轮都调，dev 驱动下实测叠加层合计 84% 单核。现在按缓冲大小分块读，大字典也走快路径。
     int key_off = (k.stride == 24) ? 8 : 0;
-    if (bytes > 0 && bytes <= sizeof(g_entry_block) && vm_readv(k.entries, g_entry_block, bytes)) {
-        for (int pass = 0; pass < 2; pass++) {
+    const int64_t per = (int64_t)(sizeof(g_entry_block) / k.stride);
+    if (k.n_entries > 0 && per > 0) {
+        bool read_ok = true;
+        for (int pass = 0; pass < 2 && read_ok; pass++) {
             if (pass == 0 && !want) continue;                       // 还不知道键地址，直接进第二遍
-            for (int64_t i = 0; i < k.n_entries; i++) {
-                uint64_t kp = 0;
-                memcpy(&kp, g_entry_block + (size_t)i * k.stride + key_off, 8);
-                kp &= 0x00FFFFFFFFFFFFFFULL;
-                if (pass == 0) { if (kp == want) return i; }
-                else if (str_equals(kp, name)) { remember_interned(name, kp); return i; }
+            for (int64_t base = 0; base < k.n_entries; base += per) {
+                int64_t cnt = k.n_entries - base < per ? k.n_entries - base : per;
+                if (!vm_readv(k.entries + (uint64_t)base * k.stride, g_entry_block, (size_t)cnt * k.stride)) { read_ok = false; break; }
+                for (int64_t j = 0; j < cnt; j++) {
+                    uint64_t kp = 0;
+                    memcpy(&kp, g_entry_block + (size_t)j * k.stride + key_off, 8);
+                    kp &= 0x00FFFFFFFFFFFFFFULL;
+                    if (pass == 0) { if (kp == want) return base + j; }
+                    else if (str_equals(kp, name)) { remember_interned(name, kp); return base + j; }
+                }
             }
         }
-        return -1;
+        if (read_ok) return -1;
     }
     // 整块读失败(条目跨到换出的页等)：退回逐条读
     for (int64_t i = 0; i < k.n_entries; i++)
@@ -169,6 +177,26 @@ inline uint64_t get_attr(uint64_t d, int64_t idx)
     return getPtr64(value_slot(k, idx));
 }
 
+// ---- 按"这张键表 + 属性名"记住查找结果(2026-11-29) ----
+// 调用方的序号缓存是一个 int，两种情况永远命不中、每轮全扫：① 属性在这个类上根本不存在(返回 -1，下轮不信 -1 又扫)，
+// 如非约瑟夫局的 out_photo_uid、监管类的 is_civilian_puppet；② 多个类共用一个缓存(g_i_outphoto 监管/求生者交替)。
+// 实测 dev 驱动局内 PySelf 一个线程 19.5% 单核，大头就是这个。键 = 条目表地址(每个键表唯一) + 名字指针 + 条目数：
+// 条目数没变 = 没插过新键，结果仍成立。"有"的结果命中后仍读 1 次键指针核对；"没有"的结果 2 秒后重查一次，
+// 防键表被释放后同地址被别的字典复用。每线程一份
+struct IdxMemo { uint64_t entries; const char *name; int64_t nent; int64_t idx; int64_t t_ms; };
+inline thread_local IdxMemo g_idx_memo[512];
+inline int64_t memo_now_ms()
+{
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+inline IdxMemo &memo_slot(uint64_t entries, const char *name)
+{
+    uint64_t h = (entries >> 3) ^ ((uint64_t)(uintptr_t)name * 0x9E3779B97F4A7C15ULL);
+    h ^= h >> 29;
+    return g_idx_memo[h & 511];
+}
+
 // 某个属性的序号：先用缓存的并校验，不对就全扫重找。序号随类属性插入顺序变，热更后可能位移，
 // 所以从不直接信任缓存 —— 最坏就是多扫一遍，不会读错属性
 inline int64_t resolve_index(uint64_t d, const Dict &dk, int64_t cached, const char *name)
@@ -179,11 +207,24 @@ inline int64_t resolve_index(uint64_t d, const Dict &dk, int64_t cached, const c
         if (want && kp == want) return cached;                      // 驻留键指针：校验只要 1 次读
         if (str_equals(kp, name)) { remember_interned(name, kp); return cached; }
     }
+    IdxMemo &m = memo_slot(dk.entries, name);
+    if (m.entries == dk.entries && m.name == name && m.nent == dk.n_entries) {
+        if (m.idx < 0) {
+            if (memo_now_ms() - m.t_ms < 2000) return -1;
+        } else if (m.idx < dk.n_entries) {
+            uint64_t kp = getPtr64(key_slot(dk, m.idx));
+            uint64_t want = interned_of(name);
+            if ((want && kp == want) || str_equals(kp, name)) return m.idx;
+        }
+    }
     // 在调用方同一份 dk 里重找(2026-11-24)。原来是 find_key(d, …)：自己重读一次字典，字典恰好在两次读之间
     // 搬了家(加/删属性后扩容压紧，序号会变)，拿到的是新布局的序号，调用方却用它去旧 dk 里取值 = 读已释放的旧条目。
     // 监管字典属性多、搬家勤，"监管闪一帧"疑似就是它。d 留着不用，保持签名不变
     (void)d;
-    return find_key_in(dk, name, -1);
+    const int64_t r = find_key_in(dk, name, -1);
+    m.entries = dk.entries; m.name = name; m.nent = dk.n_entries; m.idx = r;
+    m.t_ms = r < 0 ? memo_now_ms() : 0;
+    return r;
 }
 
 // managed-dict 实例：dict 指针在对象前 0x18。多校验一次 ob_type 是 dict，避免把别的东西当实例
@@ -255,14 +296,7 @@ inline uint64_t inst_value_slot(const InstView &v, int64_t i)
 // 按名字取属性值(对象指针)，idx 是调用方的序号缓存。没有这个属性(或这个实例没设过)时 ok=false
 inline uint64_t inst_attr(const InstView &v, int64_t &idx, const char *name, bool &ok)
 {
-    if (idx >= 0 && idx < v.k.n_entries) {
-        uint64_t kp = getPtr64(key_slot(v.k, idx));
-        uint64_t want = interned_of(name);
-        if (!((want && kp == want) || str_equals(kp, name))) idx = -1;
-    } else {
-        idx = -1;
-    }
-    if (idx < 0) idx = find_key_in(v.k, name, -1);
+    idx = resolve_index(0, v.k, idx, name);          // 同样走"键表+名字"记忆，属性缺失时不再每次全扫
     uint64_t val = idx >= 0 ? getPtr64(inst_value_slot(v, idx)) : 0;
     ok = val != 0;
     return val;
@@ -350,19 +384,35 @@ inline bool read_list(uint64_t L, int64_t &n, uint64_t &items)
 }
 
 // units_by_type 是 dict(int -> list)，按 int 键取出那条 list
+// 一个 int 键是不是 type：整个键对象一次读 32 字节(原来 3 次)
+inline bool int_key_is(uint64_t kp, int type)
+{
+    if (!is_obj(kp)) return false;
+    uint8_t b[32];
+    if (!vm_readv(kp, b, 32)) return false;
+    uint64_t tp = 0; memcpy(&tp, b + 8, 8); tp &= 0x00FFFFFFFFFFFFFFULL;
+    int64_t sz = 0; memcpy(&sz, b + 16, 8);
+    uint32_t dg = 0; memcpy(&dg, b + 24, 4);
+    return tp == PyRoot::g_int_type && sz == 1 && (int)dg == type;
+}
+
+// 2026-11-29：记住序号(同 resolve_index 的 IdxMemo，名字位放 type 当标记)。命中 = 读字典头 + 1 次键对象 + 取值
 inline uint64_t get_type_list(uint64_t ubt, int type)
 {
     Dict k;
     if (!read_dict(ubt, k)) return 0;
-    for (int64_t i = 0; i < k.n_entries; i++) {
-        uint64_t kp = getPtr64(key_slot(k, i));
-        if (!is_obj(kp) || getPtr64(kp + 8) != PyRoot::g_int_type) continue;
-        int64_t sz = 0; uint32_t dg = 0;
-        vm_readv(kp + 16, &sz, 8);
-        vm_readv(kp + 24, &dg, 4);
-        if (sz == 1 && (int)dg == type) return getPtr64(value_slot(k, i));
+    const char *tag = (const char *)(uintptr_t)(0x10000 + (unsigned)type);   // 只当记忆表的键用，从不解引用
+    IdxMemo &m = memo_slot(k.entries, tag);
+    if (m.entries == k.entries && m.name == tag && m.nent == k.n_entries) {
+        if (m.idx < 0) { if (memo_now_ms() - m.t_ms < 2000) return 0; }
+        else if (m.idx < k.n_entries && int_key_is(getPtr64(key_slot(k, m.idx)), type)) return getPtr64(value_slot(k, m.idx));
     }
-    return 0;
+    int64_t found = -1;
+    for (int64_t i = 0; i < k.n_entries; i++)
+        if (int_key_is(getPtr64(key_slot(k, i)), type)) { found = i; break; }
+    m.entries = k.entries; m.name = tag; m.nent = k.n_entries; m.idx = found;
+    m.t_ms = found < 0 ? memo_now_ms() : 0;
+    return found >= 0 ? getPtr64(value_slot(k, found)) : 0;
 }
 
 // sys.modules -> "game_kernel" -> md_dict(进程内稳定，不随对局变)。
@@ -372,8 +422,11 @@ inline uint64_t game_kernel_dict(const char *&why)
     uint64_t sm = getPtr64(PyRoot::g_modules_slot);
     if (!is_obj(sm))                          { why = T("sys.modules 取不到", "sys.modules unreadable"); return 0; }
     if (getPtr64(sm + 8) != PyRoot::g_dict_type) { why = T("sys.modules 不是dict(偏移已失效)", "sys.modules is not a dict (offset stale)"); return 0; }
-    int64_t i = find_key(sm, "game_kernel", -1);
-    if (i < 0)                                { why = T("找不到 game_kernel 模块", "game_kernel module not found"); return 0; }
+    // 记住序号：命中时只读 1 次键指针(驻留指针比较)，不再每轮扫 sys.modules。每线程一份，find_key 自带校验，错了会重扫
+    static thread_local int64_t hint = -1;
+    int64_t i = find_key(sm, "game_kernel", hint);
+    if (i < 0)                                { hint = -1; why = T("找不到 game_kernel 模块", "game_kernel module not found"); return 0; }
+    hint = i;
     uint64_t mod = get_attr(sm, i);
     if (!is_obj(mod))                         { why = T("game_kernel 模块对象无效", "game_kernel module object invalid"); return 0; }
     uint64_t md = getPtr64(mod + 0x10);

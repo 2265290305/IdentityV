@@ -743,8 +743,11 @@ static void thread_main()
 {
     build_table();
     int tick = 0, scene = -2;
+    bool fast = true;
     while (true) {
-        usleep(16 * 1000);                                          // 60 帧
+        // 是蜡像师(上一轮 is_wax)才 60 帧跑；否则 500ms 一轮，只负责更新 pid(准星/场合判断用，晚 0.5 秒无感)。2026-11-29
+        usleep(fast ? 16 * 1000 : 500 * 1000);
+        fast = false;
         Result &res = g_res[1 - g_res_active.load()];
         res = Result();
         Status st;
@@ -763,6 +766,7 @@ static void thread_main()
         // 场合：经典局 + 监管 + 蜡像师
         res.is_wax = st.is_wax = enabled && (pid == WAX_PID) && PySelf::camp() == 1 && PyScene::in_battle();
         if (!res.is_wax) { publish(); continue; }
+        fast = true;
         if (tick++ % 60 == 0) {                                     // 约 1 秒：scene_id / 室内标记
             int sid = read_scene_id(md);
             if (sid >= 0 && sid != scene) {

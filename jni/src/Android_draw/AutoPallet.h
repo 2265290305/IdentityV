@@ -493,7 +493,12 @@ static void thread_main()
         // 连续失败超过 BTN_HOLD_MS 才清空，免得一次失败就让"是不是放板"闪掉而漏点。"没有 UIBattle"是真的不在局内，立刻清空。
         // 延迟：游戏自己的放板检查每 ui_update_button_inv 帧才跑一次(UIBattleButton.tick_btn_alpha 的完整检查组)，
         // 屏幕上的按钮也是同一个值，手动按也受同样的延迟，这层绕不过去(2026-10-23 日志估 0.1~0.2s)
-        if (enabled) {
+        // 场合先判(只读几个原子量，不碰游戏内存)：不是"经典/捉迷藏局 + 能操作的求生者"就不读按钮。2026-11-29
+        // 原来先读按钮再判场合，玩监管/在大厅时也每 10ms 读一次
+        const GameCtx::Ctx gc = GameCtx::get();
+        const bool ctx_ok = (gc.classic() || gc.battle(PyCore::MODE_HIDESEEK)) && gc.survivor();
+        if (enabled && !ctx_ok) g_btn_st = -1;
+        if (enabled && ctx_ok) {
             static int64_t last_ok_ms = 0;
             static const int64_t BTN_HOLD_MS = 300;
             PyCore::InterButton ib;
@@ -510,8 +515,6 @@ static void thread_main()
 
         // 场合：经典局或捉迷藏局(两边都能放板，见 SKILL #47) + 能操作的求生者(捉迷藏里变成道具时不能交互，不跑)
         uint64_t self = 0;
-        const GameCtx::Ctx gc = GameCtx::get();
-        const bool ctx_ok = (gc.classic() || gc.battle(PyCore::MODE_HIDESEEK)) && gc.survivor();
         if (!ctx_ok || !PySelf::anchor(self)) {
             snprintf(g_status, sizeof(g_status), "%s", !ctx_ok ? T("不是求生者/不在经典或捉迷藏局内", "not survivor / not in classic or hide&seek match")
                                                                : T("自身未就绪", "self not ready"));

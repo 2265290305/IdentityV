@@ -100,7 +100,14 @@ void drawBegin() {
         ::init_My_drawdata(); //初始化绘制数据
     } 
 
-    screen_config();
+    // 2026-11-29：GetDisplayInfo 是一次到 SurfaceFlinger 的 binder 调用，原来每帧一次，perf 里占渲染线程约 8%(相对)。
+    // 只为发现转屏，250ms 问一次足够(游戏固定横屏，最坏晚 0.25 秒)；第一帧照常问
+    {
+        static int64_t last_cfg_ms = -1000000;
+        timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        const int64_t now_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (now_ms - last_cfg_ms >= 250) { last_cfg_ms = now_ms; screen_config(); }
+    }
     if (::orientation != displayInfo.orientation) {
         ::orientation = displayInfo.orientation;
         Touch::setOrientation(displayInfo.orientation);
