@@ -114,7 +114,7 @@ IdentityV/
 ├── SKILL.md                       Memory-analysis handbook (methodology, no target constants)
 ├── build.ps1                      The only build entry: build main / rtdev, -Push to the phone, sync merges main into rtdev
 ├── aide_ndk.sh                    On-device AIDE build entry
-├── <8-random-letters>.sh          Build artifact (name differs every build)
+├── out/<branch>/<date-time>_<8-random-letters>.sh   Build artifacts (one folder per branch, sorted by time)
 ├── hook_ioctl有缓兼容无敌.zip     Kernel drivers (pick by kernel version, 5.4~6.18)
 ├── 007开源骨骼进度绘制优化.zip    Snapshot of the old project housing the injection subsystem
 │

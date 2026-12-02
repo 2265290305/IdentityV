@@ -15,7 +15,7 @@
 #   - 要编的分支就是当前检出的分支：原地编(包含没提交的改动)，编完把 build_entropy.h 还原
 #   - 否则：在 .build\<分支>\ 里用 git worktree 检出该分支已提交的内容来编，不动你当前的工作区
 # 每次随机：产物名(8 个小写字母)、优化等级(-O1/-O2/-O3)、build_entropy.h 里 64 字节熵 —— 防进程名/文件哈希黑名单，别去掉。
-# 产物放在本目录：<随机名>.sh；同一分支的上一个产物会被删掉(记录在 .build\last_<分支>.txt)。
+# 产物放在 out\<分支>\<日期-时间>_<随机名>.sh(按名字排序就是按时间，不自动删，旧的自己清)；推到手机的文件名只是 <随机名>.sh。
 #
 # 环境：NDK 取 $env:ANDROID_NDK_HOME，没有就用下面的默认路径；adb 取 $env:ADB，没有就用 Android SDK 默认位置，再没有就用 PATH 里的 adb。
 
@@ -109,30 +109,23 @@ function Invoke-Build([string]$branch) {
     $built = Join-Path $src "libs\arm64-v8a\$mod.sh"
     if ($code -ne 0 -or -not (Test-Path $built)) { Fail "ndk-build 失败(退出码 $code)，往上看第一个 error" }
 
-    $out = Join-Path $Root "$mod.sh"
+    $outDir = Join-Path $Root "out\$branch"
+    New-Item -ItemType Directory -Force $outDir | Out-Null
+    $out = Join-Path $outDir ("{0}_{1}.sh" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $mod)
     Move-Item $built $out -Force
-    $state = Join-Path $BuildDir "last_$branch.txt"
-    New-Item -ItemType Directory -Force $BuildDir | Out-Null
-    $prev = if (Test-Path $state) { (Get-Content $state | Select-Object -First 1) } else { $null }
-    if ($prev -and $prev -ne "$mod.sh" -and (Test-Path (Join-Path $Root $prev))) {
-        Remove-Item (Join-Path $Root $prev) -Force
-        Write-Host "[*] 删掉 $branch 上一个产物 $prev"
-    }
-    $prevPushed = if (Test-Path $state) { (Get-Content $state | Select-Object -Skip 1 -First 1) } else { $null }
-    Set-Content $state @("$mod.sh", $prevPushed) -Encoding ascii
     $hash = (Get-FileHash $out -Algorithm SHA256).Hash
     $secs = [int]((Get-Date) - $t0).TotalSeconds
     Write-Host "[+] 完成($secs 秒)：$out" -ForegroundColor Green
     Write-Host "    sha256 $hash"
-    if ($Push) { Invoke-Push $branch $out $hash $state }
+    if ($Push) { Invoke-Push $branch $out "$mod.sh" $hash }
 }
 
 # ---------------- 推送到手机 ----------------
-function Invoke-Push([string]$branch, [string]$file, [string]$hash, [string]$state) {
+function Invoke-Push([string]$branch, [string]$file, [string]$name, [string]$hash) {
     $adb = Get-Adb
-    $name = Split-Path $file -Leaf
+    $state = Join-Path $BuildDir "pushed_$branch.txt"     # 上次推到手机的文件名，推新的后把它删掉
     $dev = (& $adb devices) | Select-String -Pattern '\tdevice$'
-    if (-not $dev) { Fail 'adb 没有连着的设备(产物已经在本目录了，连上后用 -Push 重新跑，或手动推)' }
+    if (-not $dev) { Fail 'adb 没有连着的设备(产物已经在 out 里了，连上后用 -Push 重新跑，或手动推)' }
     Write-Host "[*] 推送 $name → /data/$name"
     & $adb push $file "/sdcard/$name" | Out-Null
     # 必须 sync + drop_caches 再核对：不 sync 就重启过一次，文件变成全 0(执行无输出、退出码 0)；drop_caches 让 sha256 读的是盘上内容
@@ -140,13 +133,13 @@ function Invoke-Push([string]$branch, [string]$file, [string]$hash, [string]$sta
     & $adb shell "rm -f /sdcard/$name"
     $remote = ((& $adb shell "su -c 'sha256sum /data/$name'") -split '\s+')[0]
     if ($remote.ToUpper() -ne $hash.ToUpper()) { Fail "手机上的 sha256 对不上：$remote" }
-    $lines = Get-Content $state
-    $old = if ($lines.Count -ge 2) { $lines[1] } else { '' }
+    $old = if (Test-Path $state) { (Get-Content $state | Select-Object -First 1) } else { '' }
     if ($old -and $old -ne $name) {
         & $adb shell "su -c 'rm -f /data/$old'"
         Write-Host "[*] 删掉手机上 $branch 上一个产物 /data/$old"
     }
-    Set-Content $state @($lines[0], $name) -Encoding ascii
+    New-Item -ItemType Directory -Force $BuildDir | Out-Null
+    Set-Content $state $name -Encoding ascii
     Write-Host "[+] 已推送并核对 sha256。手机上运行：su -c /data/$name" -ForegroundColor Green
 }
 

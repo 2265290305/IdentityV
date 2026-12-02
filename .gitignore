@@ -32,6 +32,7 @@ obj/
 tools/re/
 # 构建：build.ps1 的 worktree/状态目录；产物(随机名 .sh)不进仓库；给其它 AI 的本地接入说明(含本机路径，不分发)
 /.build/
+/out/
 /*.sh
 !/aide_ndk.sh
 /jni.zip
