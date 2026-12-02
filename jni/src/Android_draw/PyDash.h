@@ -113,6 +113,19 @@ struct Track {
 };
 static Track g_tracks[4];
 
+// 小丑冲刺结束时接的技能(给 AutoPallet 记零帧结果，2026-12-03)。LSkillBase.process_complete_skill_and_state：
+// 火箭命中目标(resolve_to_targets → hit_tag) → next_skill_id = 1314/1324/1354；撞板破板/撞墙/到头 → next_skill_id_complete = 1313/1323/1353；
+// 0 = 直接出了 47(被砸晕等)，-1 = 读不到下一段技能号
+struct SawEnd { int seq = 0; int skill = 0, next = 0; int64_t ms = 0; float H[3] = {0, 0, 0}; bool H_ok = false; };
+static SawEnd g_saw_end;
+static void saw_end_note(const Event &e, int next, int64_t now, const float *H)
+{
+    g_saw_end.skill = e.skill; g_saw_end.next = next; g_saw_end.ms = now;
+    g_saw_end.H_ok = H != nullptr;
+    if (H) { g_saw_end.H[0] = H[0]; g_saw_end.H[1] = H[1]; g_saw_end.H[2] = H[2]; }
+    g_saw_end.seq++;
+}
+
 static inline bool in_ids(const int *t, int n, int v) { for (int i = 0; i < n; i++) if (t[i] == v) return true; return false; }
 
 static Track &track_of(uint64_t inst)
@@ -488,6 +501,7 @@ static Event update(uint64_t inst, uint64_t body, int64_t now, const float *H, c
     }
     const bool fresh = k.ok_ms && now - k.ok_ms <= 60;
     if (!has47) {
+        if (k.ev.kind == SAW) saw_end_note(k.ev, 0, now, H);       // 冲刺被打断出了 47(晕/其它)
         if (k.ev.kind != NONE) { printf("[冲刺] 结束 %s 技能=%d 持续=%lldms\n", kind_name(k.ev.kind), k.ev.skill, (long long)(now - k.ev.seen_ms)); fflush(stdout); }
         print_traj(k);
         k.ev = Event(); k.ok_ms = now; k.enter = 0;
@@ -513,12 +527,14 @@ static Event update(uint64_t inst, uint64_t body, int64_t now, const float *H, c
         if (k.ev.kind != NONE) { printf("[冲刺] 结束 %s 技能=%d 持续=%lldms\n", kind_name(k.ev.kind), k.ev.skill, (long long)(now - k.ev.seen_ms)); fflush(stdout); }
         print_traj(k);
         if (k.ev.kind == CHAIN_THROW) k.last_throw = k.ev;
+        const Event prev = k.ev;
         k.ev = Event();
         k.enter = enter;
         int64_t skill = 0;
-        if (!read_params()) { k.enter = 0; return none; }
+        if (!read_params()) { k.enter = 0; if (prev.kind == SAW) saw_end_note(prev, -1, now, H); return none; }
         int64_t ix = PyCore::find_key_in(p, "skill_id", -1);
-        if (ix < 0 || !PyCore::read_int(getPtr64(PyCore::value_slot(p, ix)), skill)) { k.enter = 0; return none; }
+        if (ix < 0 || !PyCore::read_int(getPtr64(PyCore::value_slot(p, ix)), skill)) { k.enter = 0; if (prev.kind == SAW) saw_end_note(prev, -1, now, H); return none; }
+        if (prev.kind == SAW) saw_end_note(prev, (int)skill, now, H);   // 冲刺后接的技能：13x3 完成(撞板/撞墙/到头) / 13x4 命中目标(人)
         Kind kind = in_ids(BUTTERFLY_IDS, 3, (int)skill) ? BUTTERFLY : in_ids(CHAIN_IDS, 3, (int)skill) ? CHAIN
                   : in_ids(THROW_IDS, 3, (int)skill) ? CHAIN_THROW : in_ids(SAW_IDS, 3, (int)skill) ? SAW : NONE;
         k.ok_ms = now;

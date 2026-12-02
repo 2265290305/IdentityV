@@ -127,8 +127,12 @@ static int   dash_margin_ms = 60;
 //      → 他附近 25 单位内没有我能放的立着的板(near/standing 过滤)，或板子 forward 读不到(zst=3)。看「[盖板] Python 读不到板子状态」。
 //   3. 「[零帧] 我跟他在板子同一侧」但我明明在板子另一边
 //      → 板子 forward(panel_forward 读 objcoor+0x90)符号/轴不对，或新版对象布局变了(SceneLayout)。对照「[僵直] 板子 … forward」那行。
-//   4. 「[零帧] … 速度=… (实测… 表里都不像，用实测)」经常出现
+//   4. 「[零帧] … 速度=… (实测… 比表快，用实测)」经常出现
 //      → 小丑基础速度/buff 跟配表推算不符(real_speed_scale≠1、天赋加速)。把实测值记下来，改 SAW_BASE 或 saw_speeds 的倍率。
+//      (实测比表慢不会用实测：那是他在转弯，见 zero_speed)
+//   4b.「[零帧] 冲刺结束 … 命中人(13x4)」且「[零帧] #N 结果 没砸中」= 火箭先撞到人(12-03 上机 3/10 次，都是我挨刀)
+//      → 看同一行「我沿板」：点击时和结束时我在板子哪侧、离板面多远；他离我多近。我延迟高时服务端上我的位置落后，
+//        刚跨过板子/离板面很近时服务端可能还认为我在他那一侧(PUT_PANEL 按服务端位置走)。据此再定要不要加"离板面至少 X"的门槛
 //   5. 「[零帧] #N 结果 砸中」(他被晕、我也挨刀) = 放晚了
 //      → 「点击」行里「距进区」应 > 0；接近 0 或为负 → 调大「比锯板线提前」或「进区前安全」。若 W 很小(延迟+C)，
 //        看「[延迟] 样本」C 是否被异常小的样本拉低(训练局/人机局 延迟读不到，C 会吞掉整段用时)。
@@ -462,17 +466,29 @@ static void zero_scan(const float *H, float ux, float uy, float v, const float *
         if (zone_test(X, P, f)) { t10 = tt; break; }
     }
 }
-// 速度：技能表的两档(有无加速零件)里挑离实测近的；实测不稳(冲刺刚开始 120ms 内/读不到)按快的那档(偏早 = 安全侧)
+// 速度(12-03 上机后改)：只用技能表的两档(有无加速零件)，实测只用来挑档；
+//   实测比快档还快 12% 以上 = 有表里没有的加速 buff → 用实测(偏早 = 安全侧)；
+//   实测比表慢 = 他在转弯(80ms 窗口里方向在变，最小二乘的速度会偏小) → 不信实测，按表。
+//   旧版"都不像就用实测"在 #6 用了转弯时的 56.5，点晚 168ms 被砸中+挨刀。
+//   冲刺刚开始 120ms 内/读不到实测：按快档。
+// 所有移速 buff 游戏里统一走 MoveSpeedMgr.speed_real(基础 × 状态倍率 × buff 合计)，但基类是 Cython、字段未必读得到，所以不读它
 static float zero_speed(int skill, float meas, bool meas_ok, float since_ms, int &pick)
 {
     float v0 = 0.f, v1 = 0.f;
     PyDash::saw_speeds(skill, v0, v1);
     if (!meas_ok || since_ms < 120.f) { pick = 1; return v1; }
-    float e0 = fabsf(meas - v0) / v0, e1 = fabsf(meas - v1) / v1;
-    if (e0 < 0.12f || e1 < 0.12f) { pick = e0 < e1 ? 0 : 1; return pick ? v1 : v0; }
-    pick = 2;                                                      // 都不像(别的加速 buff)：直接用实测
-    return meas;
+    if (meas > v1 * 1.12f) { pick = 2; return meas; }
+    pick = meas >= 0.5f * (v0 + v1) ? 1 : 0;
+    return pick ? v1 : v0;
 }
+// 沿板子 forward 的有符号距离(正负 = 在板子哪一侧)
+static inline float signed_along(const float *X, const float *P, const float f[3])
+{
+    return (X[0] - P[0]) * f[0] + (X[1] - P[1]) * f[1] + (X[2] - P[2]) * f[2];
+}
+// 最近一次零帧点击的板子(冲刺结束时打「[零帧] 冲刺结束」用)
+struct ZeroLast { int id = 0; int64_t t = 0; uint64_t inst = 0; float P[3] = {0, 0, 0}, f[3] = {0, 0, 0}; bool f_ok = false; int seq = 0; };
+static ZeroLast g_zlast;
 struct ZeroLog { uint64_t inst = 0, board = 0; int64_t seen = 0; int state = -1; };
 static ZeroLog g_zlog[16];
 static bool zero_log_once(uint64_t inst, int64_t seen, uint64_t board, int state)   // 每段冲刺×每块板，状态变了才打一行
@@ -800,6 +816,22 @@ static void thread_main()
             nh++;
         }
         publish_speeds(spd, nspd);
+        // 零帧点过之后，那段冲刺结束了：接的技能 13x3 = 完成(撞板破板/撞墙/到头)、13x4 = 命中目标(人)、0 = 被打断出了 47
+        if (g_zlast.id && PyDash::g_saw_end.seq != g_zlast.seq) {
+            const PyDash::SawEnd &se = PyDash::g_saw_end;
+            g_zlast.seq = se.seq;
+            if (t - g_zlast.t < 3000) {
+                const int tail = se.next % 10;
+                const char *what = se.next == 0 ? "被打断(出了技能状态)" : se.next < 0 ? "下一段读不到" : tail == 3 ? "完成(撞板/撞墙/到头)" : tail == 4 ? "命中人" : "其它";
+                char side[96] = "板子朝向读不到";
+                if (g_zlast.f_ok && se.H_ok)
+                    snprintf(side, sizeof(side), "我沿板=%+.1f 他沿板=%+.1f", signed_along(S, g_zlast.P, g_zlast.f), signed_along(se.H, g_zlast.P, g_zlast.f));
+                printf("[零帧] #%d 冲刺结束 点后%lldms 技能=%d 接=%d(%s) 他离我=%.1f 他离板=%.1f %s\n", g_zlast.id, (long long)(t - g_zlast.t),
+                       se.skill, se.next, what, se.H_ok ? hdist(S, se.H) : -1.f, se.H_ok ? hdist(g_zlast.P, se.H) : -1.f, side);
+                fflush(stdout);
+            }
+            g_zlast.id = 0;
+        }
         bool any_circle = false, any_pred = false;
         for (int i = 0; i < nh; i++) { any_circle |= hs[i].circle; any_pred |= hs[i].pred_on; }
 
@@ -948,7 +980,7 @@ static void thread_main()
                     static const char *SN[] = {"", "计划", "来不及", "路线不进这块板的砸中区", "我跟他在板子同一侧(他会先撞到我)"};
                     printf("[零帧] %s 板=0x%llx 技能=%d 冲刺后%.0fms 速度=%.1f(实测%.1f %s) 到锯板线=%.0fms 进砸中区=%.0fms "
                            "W=%.0f(延迟%.0f+C%.0f) 提前=%d 安全=%d 点击=%.0fms后 他离板=%.1f 我离板=%.1f\n",
-                           SN[state], (unsigned long long)o, hu.dash.skill, since, v, mv, pick == 0 ? "取无加速零件档" : pick == 1 ? "取加速零件档" : "表里都不像，用实测",
+                           SN[state], (unsigned long long)o, hu.dash.skill, since, v, mv, pick == 0 ? "取无加速零件档" : pick == 1 ? "取加速零件档" : "比表快，用实测",
                            t20, t10, W, net_rtt(), net_c(), zero_lead_ms, zero_safe_ms, tap_in, hdist(hu.H, bi.pos), hdist(S, bi.pos));
                     fflush(stdout);
                 }
@@ -1261,6 +1293,22 @@ static void thread_main()
                        "比原定晚%.0fms ⇒ 预计服务端倒板时：距锯板线%.0fms 距进区%.0fms 他离板=%.1f\n",
                        g_rec_id, (unsigned long long)best, zt.skill, zt.v, zt.meas, zt.t20, zt.t10, zt.w, net_rtt(), net_c(),
                        zt.tap_in < 0.f ? -zt.tap_in : 0.f, zt.t20 - wait - zt.w, zt.t10 - wait - zt.w, zt.hd);
+                // 记下这块板，冲刺结束那一刻再打一行(撞板 13x3 / 撞人 13x4，各自离我/离板多远、我在板子哪侧)
+                const BoardInfo &zbi = infos[best];
+                int zhow = 0;
+                const int zpi = PyPanel::find(best, zbi.pos, zhow);
+                g_zlast = ZeroLast();
+                g_zlast.id = g_rec_id; g_zlast.t = t; g_zlast.inst = zt.inst;
+                memcpy(g_zlast.P, zbi.pos, sizeof(g_zlast.P));
+                g_zlast.f_ok = zpi >= 0 && panel_forward(PyPanel::g_list[zpi].scene, g_zlast.f);
+                g_zlast.seq = PyDash::g_saw_end.seq;
+                if (g_zlast.f_ok) {
+                    int zh = -1;
+                    for (int i = 0; i < nh; i++) if (hs[i].inst == zt.inst) zh = i;
+                    printf("[零帧] #%d 两侧 我沿板=%+.1f(离板%.1f) 他沿板=%+.1f 我离他=%.1f\n", g_rec_id,
+                           signed_along(S, zbi.pos, g_zlast.f), hdist(S, zbi.pos), zh >= 0 ? signed_along(hs[zh].H, zbi.pos, g_zlast.f) : 0.f,
+                           zh >= 0 ? hdist(S, hs[zh].H) : -1.f);
+                }
             }
             char zs[64] = "-", sts[48] = "-";
             if (hn >= 0) {
