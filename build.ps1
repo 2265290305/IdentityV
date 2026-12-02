@@ -135,7 +135,8 @@ function Invoke-Push([string]$branch, [string]$file, [string]$hash, [string]$sta
     if (-not $dev) { Fail 'adb 没有连着的设备(产物已经在本目录了，连上后用 -Push 重新跑，或手动推)' }
     Write-Host "[*] 推送 $name → /data/$name"
     & $adb push $file "/sdcard/$name" | Out-Null
-    & $adb shell "su -c 'cp /sdcard/$name /data/$name && chmod 755 /data/$name'"
+    # 必须 sync + drop_caches 再核对：不 sync 就重启过一次，文件变成全 0(执行无输出、退出码 0)；drop_caches 让 sha256 读的是盘上内容
+    & $adb shell "su -c 'cp /sdcard/$name /data/$name && chmod 755 /data/$name && sync && echo 3 > /proc/sys/vm/drop_caches'"
     & $adb shell "rm -f /sdcard/$name"
     $remote = ((& $adb shell "su -c 'sha256sum /data/$name'") -split '\s+')[0]
     if ($remote.ToUpper() -ne $hash.ToUpper()) { Fail "手机上的 sha256 对不上：$remote" }
