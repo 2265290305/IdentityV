@@ -276,7 +276,7 @@ static const CfgItem CFG_ITEMS[] = {
     {"pallet_predict", CFG_BOOL, &AutoPallet::predict_fast},      {"pallet_predict_mps", CFG_FLOAT, &AutoPallet::fast_mps},
     {"pallet_lead_ms", CFG_INT, &AutoPallet::lead_ms},            // 上面三个是封存的旧预判，键保留(旧配置照读)
     {"pallet_dash", CFG_BOOL, &AutoPallet::dash_on},              {"pallet_dash_margin", CFG_INT, &AutoPallet::dash_margin_ms},
-    {"pallet_zero", CFG_BOOL, &AutoPallet::zero_on},              {"pallet_zero_lead", CFG_INT, &AutoPallet::zero_lead_ms},
+    {"pallet_zero", CFG_BOOL, &AutoPallet::zero_on},              {"pallet_zero_dist", CFG_FLOAT, &AutoPallet::zero_dist},
     {"pallet_zero_safe", CFG_INT, &AutoPallet::zero_safe_ms},     {"pallet_zero_fb", CFG_BOOL, &AutoPallet::zero_fallback},
     {"pallet_stiff", CFG_BOOL, &AutoPallet::stiff_on},            {"pallet_stiff_lead", CFG_INT, &AutoPallet::stiff_lead_ms},
     {"pallet_width", CFG_FLOAT, &AutoPallet::width},              {"pallet_random", CFG_BOOL, &AutoPallet::random_width},
@@ -5013,7 +5013,7 @@ void Layout_tick_UI(bool *main_thread_flag) {
             help_marker("红蝶刹那生灭、鹿头钩墙飞行时，按技能路线算出他什么时候经过板子，按当前网络延迟提前放板。余量和延迟在「详细设置」里",
                         "For Red Butterfly's dash and Bane's chain fly, compute when the path crosses the pallet and tap ahead by the current network delay. Margin and delay are in Settings");
             ImGui::Checkbox(T("小丑零帧板##pallet_zero", "Smiley Face zero-frame##pallet_zero"), &AutoPallet::zero_on);
-            help_marker("小丑火箭冲刺朝板子冲来时，让板子在他快到板前(锯板线 20 单位附近、进砸中区之前)开始倒：火箭撞板被吃掉，不晕他、我也不挨刀。时机参数在「详细设置」",
+            help_marker("小丑火箭冲刺朝板子冲来时，让板子在他离板面约 14 单位(默认，可调)时开始倒：火箭撞板被吃掉，不晕他、我也不挨刀。时机参数在「详细设置」",
                         "When the rocket dash heads at the pallet, start the drop just before he reaches it (near the 20-unit saw line, before the hit zone): the rocket breaks the pallet, no stun and no hit on you. Timing is in Settings");
 
             ImGui::Checkbox(T("僵直补砸##pallet_stiff", "Wait out hunter recovery##pallet_stiff"), &AutoPallet::stiff_on);
@@ -5289,11 +5289,11 @@ static void draw_settings_window()
         help_marker("让板子在他进区前多少毫秒开始倒。点早了有游戏 1.1 秒检测窗兜着，点晚就穿过去了，宁大勿小",
                     "How long before he enters the zone the pallet should start falling. Early is covered by the game's 1.1 s check window; late means he passes through");
         ImGui::SeparatorText(T("小丑零帧板", "Smiley Face zero-frame"));
-        ImGui::SliderInt(T("比锯板线提前(ms)##pallet_zl", "Before saw line (ms)##pallet_zl"), &AutoPallet::zero_lead_ms, -100, 300);
-        help_marker("服务端开始倒板的时刻比他到锯板线(离板 20 单位)早多少毫秒。越大越安全但他越可能看见转弯；负数 = 他过了锯板线才倒(更像 0 帧，余量变小)。"
-                    "日志 [零帧] #N 结果：被毁且没砸中 = 成功；砸中 = 放晚了(调大)；倒了没毁 = 他没撞/转弯了(调小)",
-                    "How many ms before he reaches the saw line (20 units from the pallet) the server should start the drop. Larger = safer but he may see it and turn; "
-                    "negative = drop after he crosses the line (closer to zero-frame, less margin). Log [零帧] result: destroyed & no stun = success; stunned = too late (raise); dropped but not destroyed = he turned (lower)");
+        ImGui::SliderFloat(T("倒板时他离板面##pallet_zd", "His distance at drop##pallet_zd"), &AutoPallet::zero_dist, AutoPallet::ZERO_DIST_MIN, AutoPallet::ZERO_DIST_MAX, "%.1f");
+        help_marker("服务端开始倒板时，他沿板子朝向离板面多远(游戏单位，约 12 = 1 米)。实测真零帧在 10~20、离板 24 以上倒板会被他先打到。"
+                    "每次零帧日志最后一行「[零帧] #N 结论」会告诉你往大还是往小调：命中人/早放被撞碎 = 调小，砸中他但我挨刀 = 调大",
+                    "How far from the pallet plane he should be when the server starts the drop (game units, ~12 = 1 m). Real zero-frames happened at 10~20; dropping at 24+ got you hit first. "
+                    "The last log line of each attempt, \"[零帧] #N 结论\", says which way to adjust: hit you / broken late = lower, stunned him but you got hit = raise");
         ImGui::SliderInt(T("进区前安全(ms)##pallet_zs", "Safety before zone (ms)##pallet_zs"), &AutoPallet::zero_safe_ms, 0, 150);
         help_marker("无论上面怎么设，服务端倒板都不晚于他进砸中区前这么多毫秒(进区后是赛跑：可能晕他但我也挨刀)",
                     "Whatever the setting above, the drop starts at least this long before he enters the hit zone (inside it's a race: stun, but you get hit too)");

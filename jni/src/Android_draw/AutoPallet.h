@@ -115,8 +115,10 @@ static int   dash_margin_ms = 60;
 // 不分 提前/刚好/随机、不等钩中墙、不判来不及(路线经过板子就尽早点，砸不到顶多白放一块)。
 // 小丑零帧板(2026-12-03，反编译依据见 auto-pallet.md「12-02 读板子反编译」及其后几节)：
 //   服务端火箭每个固定帧查"前方 60° 内、20 单位内有正在倒/已倒的板"→ 破板(不晕、不伤、火箭结束)；板子砸中区(正在倒)= 沿板朝向 <10、横向 <12。
-//   所以要让服务端开始倒板的时刻落在：他到锯板线(20)附近 ~ 他进砸中区(10)之前。晚了 = 赛跑(晕+伤)或直接被撞；早了 = 他看见能转弯。
-//   目标时刻 = 到锯板线 − zero_lead_ms，且不晚于 进砸中区 − zero_safe_ms；点击时刻 = 目标 − W(延迟 + C，见下)。
+//   12-03 两局实测(用户 150ms、对面 20ms)：真零帧(板子开始倒后 ≤200ms 被毁)时，倒板那刻他沿板朝向离板面 9.7~20.5(多在 14~18)；
+//   离板面 24~26 时倒板 = 他的火箭先命中我(冲刺后接 13x4)，板子照常倒完 —— 就是"早了单纯受伤"。为什么早了会命中我，代码里还没找到。
+//   所以目标改成距离：服务端开始倒板时他离板面 zero_dist(默认 14)，且不晚于 进砸中区 − zero_safe_ms；点击时刻 = 目标时刻 − W(延迟 + C，见下)。
+//   ("倒板那刻他离板面"= 我们看到板子状态变化那一刻读到的他的位置：板子状态和他的位置都晚一个下行，两者对齐 ≈ 服务端倒板时他在哪)
 //   开着时冲刺中的小丑不走常规"进区就砸"/若辰圆形(那两条对冲刺小丑都是放晚)；来不及零帧且 zero_fallback 开着才退回常规(换晕)
 //
 // 小丑零帧 可能的问题 → 看哪条日志 → 怎么处理(日志在 /data/local/tmp/idv_logs/latest.log)：
@@ -133,17 +135,18 @@ static int   dash_margin_ms = 60;
 //   4b.「[零帧] 冲刺结束 … 命中人(13x4)」且「[零帧] #N 结果 没砸中」= 火箭先撞到人(12-03 上机 3/10 次，都是我挨刀)
 //      → 看同一行「我沿板」：点击时和结束时我在板子哪侧、离板面多远；他离我多近。我延迟高时服务端上我的位置落后，
 //        刚跨过板子/离板面很近时服务端可能还认为我在他那一侧(PUT_PANEL 按服务端位置走)。据此再定要不要加"离板面至少 X"的门槛
-//   5. 「[零帧] #N 结果 砸中」(他被晕、我也挨刀) = 放晚了
-//      → 「点击」行里「距进区」应 > 0；接近 0 或为负 → 调大「比锯板线提前」或「进区前安全」。若 W 很小(延迟+C)，
-//        看「[延迟] 样本」C 是否被异常小的样本拉低(训练局/人机局 延迟读不到，C 会吞掉整段用时)。
-//   6. 「[零帧] #N 结果 … 倒了没毁」/「没砸中」= 他看见板子倒了转弯，或根本没撞
-//      → 调小「比锯板线提前」(可以到负数)。若「点击」行「距锯板线」远大于 0(几百 ms)，说明点太早。
+//   5. 每次零帧最后都有一行「[零帧] #N 结论 …：倒板时他离板面 x(目标 D) → 建议 …」，按它调详细设置里的「倒板时他离板面」：
+//      命中人(13x4) = 太早 → 调小；砸中(他被晕、我挨刀) = 太晚 → 调大；早放被撞碎(倒了一阵才毁)/他没撞 = 偏早 → 调小。
+//      若 x 跟 D 差很多(>4)：是 W 不准(看「[延迟] 样本」C；训练局/人机局延迟读不到，C 会吞掉整段用时)或他中途转弯/变速。
+//   6. 结论判"零帧成功"的标准：板子开始倒后 ZERO_OK_MS(200ms) 内被毁，且没命中人、他没被晕。
 //   7. 「[零帧] 来不及」频繁出现
 //      → 他起冲刺时离板太近(物理上来不及)，或 W 偏大(C 默认 180，前 3 次自动放板后才用实测)。正常现象，zero_fallback 兜底换晕。
 //   8. 点了但游戏没放板：「命中但游戏按钮不是放板(N)」→ 我离板太远/按钮被别的交互占了；「[盖板] … invalid_position」→ 触摸点坐标越界(详细设置里重对)。
 //   9. 冲刺中被常规逻辑提前点了(画面上他还远) → 看「[放板] #N 点击 来源=」：是「常规」说明 zst 没压住(他的 dash.kind 不是 SAW)，回到第 1 条。
 static bool  zero_on = true;
-static int   zero_lead_ms = 30;      // 目标比"到锯板线"早多少 ms(负数 = 比锯板线晚，更贴近 0 帧但余量小)
+static float zero_dist = 14.f;       // 目标：服务端开始倒板时他沿板朝向离板面多远(游戏单位，约 11.9/米)。小 = 晚，大 = 早
+static const float ZERO_DIST_MIN = 8.f, ZERO_DIST_MAX = 22.f;
+static const int64_t ZERO_OK_MS = 200;   // 板子开始倒后这么久内被毁才算零帧成功
 static int   zero_safe_ms = 40;      // 无论如何不晚于"进砸中区"前这么多 ms
 static bool  zero_fallback = true;   // 来不及零帧时照常砸(会晕他，但我大概率也挨这一刀)
 
@@ -450,13 +453,15 @@ static DashPlan &dash_plan_of(uint64_t inst, int64_t seen, uint64_t board)
 // 锯板线 = LSkillSawSprint.check_break_panel 第二分支：三维距离 < 20、板在他朝向 60° 内(水平)、还没越过板面(get_panel_hit_dis ≤ 0)；
 // 遮挡射线不算(看不到墙，交给 t10 兜底)。路线 = 匀速直线、高度不变(冲刺每步沿当前朝向走 speed_real × dt，转向就重算)
 static const float ZERO_SAW_R = 20.f, ZERO_SAW_COS = 0.5f, ZERO_HORIZON_MS = 1500.f, ZERO_STEP_MS = 2.f;
-static void zero_scan(const float *H, float ux, float uy, float v, const float *P, const float f[3], float &t20, float &t10)
+// tD = 他沿板朝向离板面 ≤ D(零帧目标距离)的时刻
+static void zero_scan(const float *H, float ux, float uy, float v, const float *P, const float f[3], float D, float &t20, float &t10, float &tD)
 {
-    t20 = t10 = -1.f;
+    t20 = t10 = tD = -1.f;
     float fs = f[0] * ux + f[1] * uy < 0.f ? -1.f : 1.f;          // 板朝向按他前进方向取正(get_panel_hit_dis 的 dir1)
     for (float tt = 0.f; tt <= ZERO_HORIZON_MS; tt += ZERO_STEP_MS) {
         const float s = v * tt / 1000.f;
         const float X[3] = {H[0] + ux * s, H[1] + uy * s, H[2]};
+        if (tD < 0.f && fabsf((X[0] - P[0]) * f[0] + (X[1] - P[1]) * f[1] + (X[2] - P[2]) * f[2]) <= D) tD = tt;
         if (t20 < 0.f) {
             float dx = P[0] - X[0], dy = P[1] - X[1], dz = P[2] - X[2];
             float d3 = sqrtf(dx * dx + dy * dy + dz * dz), dh = sqrtf(dx * dx + dy * dy);
@@ -521,6 +526,8 @@ struct TapRec {
     float    drop_along = 0.f, drop_across = 0.f;
     int64_t  t_destroy = -1;                           // Python 板子状态变 5(DESTROY) 的时刻(点击后 ms)：火箭破板 = 零帧成功的信号
     bool     zero = false;                             // 这次是小丑零帧点的
+    int      saw_next = 0;                             // 零帧：他这段冲刺结束后接的技能(13x3 完成 / 13x4 命中人)，0 = 还没结束/没记到
+    float    zero_target = 0.f;                        // 零帧：点击时的目标距离 D
     int      last_st = -999;                           // 板子 Python 状态序列(日志)
     char     st_seq[64] = "";
 };
@@ -564,7 +571,25 @@ static void rec_finish(const char *verdict)
     char des[32] = "-";
     if (r.t_destroy >= 0) snprintf(des, sizeof(des), "点后%lldms", (long long)r.t_destroy);
     printf("[放板] #%d 结果 %s 倒板=%s 砸中=%s 被毁=%s 板子状态序列=%s 他在区里=%s\n", r.id, verdict, drop, hit, des, r.st_seq, inz);
-    if (r.zero) printf("[零帧] #%d 结果 %s(被毁=%s 砸中=%s；被毁且没砸中=零帧成功，砸中=放晚了，倒了没毁=他没撞/转弯了)\n", r.id, verdict, des, hit);
+    if (r.zero) {
+        // 结论(12-03 定)：零帧成功 = 板子开始倒后 ZERO_OK_MS 内被毁，且没命中人、他没被晕
+        const char *what, *advice;
+        const int tail = r.saw_next > 0 ? r.saw_next % 10 : 0;
+        if (tail == 4)                    { what = "命中人(太早)";              advice = "调小「倒板时他离板面」"; }
+        else if (r.t_hit >= 0)            { what = "砸中他但我也挨刀(太晚)";    advice = "调大「倒板时他离板面」"; }
+        else if (r.t_destroy >= 0 && r.t_drop >= 0 && r.t_destroy - r.t_drop <= ZERO_OK_MS)
+                                          { what = "零帧成功";                  advice = "不用动"; }
+        else if (r.t_destroy >= 0)        { what = "早放被撞碎(不是零帧)";      advice = "调小「倒板时他离板面」"; }
+        else                              { what = "他没撞(转弯/停了)";         advice = "偏早，可以调小「倒板时他离板面」"; }
+        char gap[32] = "-";
+        if (r.t_destroy >= 0 && r.t_drop >= 0) snprintf(gap, sizeof(gap), "倒后%lldms被毁", (long long)(r.t_destroy - r.t_drop));
+        if (r.drop_snap)
+            printf("[零帧] #%d 结论 %s：倒板时他离板面 %.1f(目标 %.1f) %s 冲刺后接=%d → 建议：%s\n",
+                   r.id, what, r.drop_along, r.zero_target, gap, r.saw_next, advice);
+        else
+            printf("[零帧] #%d 结论 %s：没记到倒板那刻他的位置(目标 %.1f) %s 冲刺后接=%d → 建议：%s\n",
+                   r.id, what, r.zero_target, gap, r.saw_next, advice);
+    }
     fflush(stdout);
 }
 
@@ -828,6 +853,7 @@ static void thread_main()
                     snprintf(side, sizeof(side), "我沿板=%+.1f 他沿板=%+.1f", signed_along(S, g_zlast.P, g_zlast.f), signed_along(se.H, g_zlast.P, g_zlast.f));
                 printf("[零帧] #%d 冲刺结束 点后%lldms 技能=%d 接=%d(%s) 他离我=%.1f 他离板=%.1f %s\n", g_zlast.id, (long long)(t - g_zlast.t),
                        se.skill, se.next, what, se.H_ok ? hdist(S, se.H) : -1.f, se.H_ok ? hdist(g_zlast.P, se.H) : -1.f, side);
+                if (g_rec.active && g_rec.zero && g_rec.id == g_zlast.id) g_rec.saw_next = se.next;   // 给「[零帧] #N 结论」用
                 fflush(stdout);
             }
             g_zlast.id = 0;
@@ -904,7 +930,7 @@ static void thread_main()
         PyDash::Kind db_kind = PyDash::NONE, db_wait_kind = PyDash::NONE;
         DashPlan db_plan;
         // 小丑零帧：到点该放的板 zb / 还没到点、最早那块 zb_wait_board(zb_wait ms 后)
-        struct ZeroTap { uint64_t inst = 0; int skill = 0, pick = 0; float v = 0, meas = 0, t20 = -1, t10 = -1, w = 0, tap_in = 0, hd = 0; };
+        struct ZeroTap { uint64_t inst = 0; int skill = 0, pick = 0; float v = 0, meas = 0, t20 = -1, t10 = -1, tD = -1, D = 0, w = 0, tap_in = 0, hd = 0, al0 = 0, vf = 0; };
         uint64_t zb = 0, zb_wait_board = 0;
         float zb_d = 1e30f, zb_wait = 1e30f;
         ZeroTap zt, ztw;
@@ -959,8 +985,9 @@ static void thread_main()
                 int pick = 0;
                 const float v = zero_speed(hu.dash.skill, mv, true, since, pick);
                 const float ux = hu.vx / mv, uy = hu.vy / mv;
-                float t20 = -1.f, t10 = -1.f;
-                zero_scan(hu.H, ux, uy, v, bi.pos, zf, t20, t10);
+                float t20 = -1.f, t10 = -1.f, tD = -1.f;
+                const float D = zero_dist < ZERO_DIST_MIN ? ZERO_DIST_MIN : (zero_dist > ZERO_DIST_MAX ? ZERO_DIST_MAX : zero_dist);
+                zero_scan(hu.H, ux, uy, v, bi.pos, zf, D, t20, t10, tD);
                 const float sh = (hu.H[0] - bi.pos[0]) * zf[0] + (hu.H[1] - bi.pos[1]) * zf[1];   // 他在板哪侧
                 const float ss = (S[0] - bi.pos[0]) * zf[0] + (S[1] - bi.pos[1]) * zf[1];         // 我在板哪侧
                 const float W = net_w();
@@ -970,7 +997,7 @@ static void thread_main()
                 else if (sh * ss > 0.f) state = 4;
                 else {
                     const float latest = t10 - (float)zero_safe_ms;
-                    float target = (t20 >= 0.f ? t20 : t10) - (float)zero_lead_ms;
+                    float target = tD >= 0.f ? tD : t10;                 // 目标：服务端倒板时他离板面 D
                     if (target > latest) target = latest;
                     tap_in = target - W;
                     state = latest - W < 0.f ? 2 : 1;
@@ -978,15 +1005,16 @@ static void thread_main()
                 zst[h] = state == 1 ? 1 : state == 2 ? 2 : 3;
                 if (zero_log_once(hu.inst, hu.dash.seen_ms, o, state)) {
                     static const char *SN[] = {"", "计划", "来不及", "路线不进这块板的砸中区", "我跟他在板子同一侧(他会先撞到我)"};
-                    printf("[零帧] %s 板=0x%llx 技能=%d 冲刺后%.0fms 速度=%.1f(实测%.1f %s) 到锯板线=%.0fms 进砸中区=%.0fms "
-                           "W=%.0f(延迟%.0f+C%.0f) 提前=%d 安全=%d 点击=%.0fms后 他离板=%.1f 我离板=%.1f\n",
+                    printf("[零帧] %s 板=0x%llx 技能=%d 冲刺后%.0fms 速度=%.1f(实测%.1f %s) 到离板面%.1f=%.0fms 到锯板线=%.0fms 进砸中区=%.0fms "
+                           "W=%.0f(延迟%.0f+C%.0f) 安全=%d 点击=%.0fms后 他离板=%.1f 我离板=%.1f\n",
                            SN[state], (unsigned long long)o, hu.dash.skill, since, v, mv, pick == 0 ? "取无加速零件档" : pick == 1 ? "取加速零件档" : "比表快，用实测",
-                           t20, t10, W, net_rtt(), net_c(), zero_lead_ms, zero_safe_ms, tap_in, hdist(hu.H, bi.pos), hdist(S, bi.pos));
+                           D, tD, t20, t10, W, net_rtt(), net_c(), zero_safe_ms, tap_in, hdist(hu.H, bi.pos), hdist(S, bi.pos));
                     fflush(stdout);
                 }
                 if (state != 1) continue;
                 ZeroTap z; z.inst = hu.inst; z.skill = hu.dash.skill; z.pick = pick; z.v = v; z.meas = mv;
-                z.t20 = t20; z.t10 = t10; z.w = W; z.tap_in = tap_in; z.hd = hdist(hu.H, bi.pos);
+                z.t20 = t20; z.t10 = t10; z.tD = tD; z.D = D; z.w = W; z.tap_in = tap_in; z.hd = hdist(hu.H, bi.pos);
+                z.al0 = fabsf(signed_along(hu.H, bi.pos, zf)); z.vf = v * fabsf(ux * zf[0] + uy * zf[1]);   // 沿板朝向的距离和接近速度
                 const float d = hdist(S, bi.pos);
                 if (tap_in <= 0.f) { if (d < zb_d) { zb_d = d; zb = o; zt = z; } }
                 else if (tap_in < zb_wait) { zb_wait = tap_in; zb_wait_board = o; ztw = z; }
@@ -1289,10 +1317,12 @@ static void thread_main()
                 // 预测时刻 t20/t10 从算的那一轮起算；那一轮之后又等了 wait(睡到点)才点，服务端倒板 ≈ wait + W 之后。
                 // 距锯板线 < 0 = 服务端倒板时他已过锯板线(下一帧就破板)；距进区 应 > 0，越接近 0 越险
                 const float wait = zt.tap_in > 0.f ? zt.tap_in : 0.f;
-                printf("[零帧] #%d 点击 板=0x%llx 技能=%d 速度=%.1f(实测%.1f) 到锯板线=%.0fms 进砸中区=%.0fms W=%.0f(延迟%.0f+C%.0f) "
-                       "比原定晚%.0fms ⇒ 预计服务端倒板时：距锯板线%.0fms 距进区%.0fms 他离板=%.1f\n",
-                       g_rec_id, (unsigned long long)best, zt.skill, zt.v, zt.meas, zt.t20, zt.t10, zt.w, net_rtt(), net_c(),
-                       zt.tap_in < 0.f ? -zt.tap_in : 0.f, zt.t20 - wait - zt.w, zt.t10 - wait - zt.w, zt.hd);
+                const float est = zt.al0 - zt.vf * (wait + zt.w) / 1000.f;   // 预计服务端倒板时他离板面多远(按直线匀速推)
+                printf("[零帧] #%d 点击 板=0x%llx 技能=%d 速度=%.1f(实测%.1f) 他离板面=%.1f 到离板面%.1f=%.0fms 进砸中区=%.0fms W=%.0f(延迟%.0f+C%.0f) "
+                       "比原定晚%.0fms ⇒ 预计服务端倒板时他离板面≈%.1f 距进区%.0fms 他离板=%.1f\n",
+                       g_rec_id, (unsigned long long)best, zt.skill, zt.v, zt.meas, zt.al0, zt.D, zt.tD, zt.t10, zt.w, net_rtt(), net_c(),
+                       zt.tap_in < 0.f ? -zt.tap_in : 0.f, est, zt.t10 - wait - zt.w, zt.hd);
+                rc.zero_target = zt.D;
                 // 记下这块板，冲刺结束那一刻再打一行(撞板 13x3 / 撞人 13x4，各自离我/离板多远、我在板子哪侧)
                 const BoardInfo &zbi = infos[best];
                 int zhow = 0;
@@ -1311,6 +1341,7 @@ static void thread_main()
                 }
             }
             char zs[64] = "-", sts[48] = "-";
+            if (from_zero) for (int i = 0; i < nh; i++) if (hs[i].inst == zt.inst) hn = i;   // 零帧：结果跟冲刺的那个小丑
             if (hn >= 0) {
                 rc.hunter = hs[hn].inst;
                 states_text(hs[hn].inst, sts, sizeof(sts));
