@@ -1,6 +1,6 @@
 # 注入子系统：ptrace + Dobby + 内嵌 CPython
 
-> 路径占位符：`<007>` = `C:\Users\31297\Desktop\Code_For_id5\007开源骨骼进度绘制优化`，
+> 路径占位符：`<007>` = `C:\Users\31297\Desktop\Projects\Code_For_id5\007开源骨骼进度绘制优化`，
 > `<存档>` = `C:\Users\31297\Desktop\逆向存档`，`<NDK>` = `E:\android-ndk-r27d-windows\android-ndk-r27d`。
 
 **状态：2026-09-22 在 `2026.0917_b6f53566` 上完整跑通。** 密码机进度已通过注入读出。

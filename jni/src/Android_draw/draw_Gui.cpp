@@ -16,6 +16,7 @@
 #include "AutoStruggle.h"
 #include "AutoMusician.h"
 #include "AutoDrinker.h"
+#include "AutoInteract.h"
 #include "NativeBones.h"
 #include "GeniusTree.h"
 #include "PyWaterFight.h"
@@ -275,6 +276,8 @@ static const CfgItem CFG_ITEMS[] = {
     {"pallet_predict", CFG_BOOL, &AutoPallet::predict_fast},      {"pallet_predict_mps", CFG_FLOAT, &AutoPallet::fast_mps},
     {"pallet_lead_ms", CFG_INT, &AutoPallet::lead_ms},            // 上面三个是封存的旧预判，键保留(旧配置照读)
     {"pallet_dash", CFG_BOOL, &AutoPallet::dash_on},              {"pallet_dash_margin", CFG_INT, &AutoPallet::dash_margin_ms},
+    {"pallet_zero", CFG_BOOL, &AutoPallet::zero_on},              {"pallet_zero_lead", CFG_INT, &AutoPallet::zero_lead_ms},
+    {"pallet_zero_safe", CFG_INT, &AutoPallet::zero_safe_ms},     {"pallet_zero_fb", CFG_BOOL, &AutoPallet::zero_fallback},
     {"pallet_stiff", CFG_BOOL, &AutoPallet::stiff_on},            {"pallet_stiff_lead", CFG_INT, &AutoPallet::stiff_lead_ms},
     {"pallet_width", CFG_FLOAT, &AutoPallet::width},              {"pallet_random", CFG_BOOL, &AutoPallet::random_width},
     {"pallet_width_lo", CFG_FLOAT, &AutoPallet::width_lo},        {"pallet_width_hi", CFG_FLOAT, &AutoPallet::width_hi},
@@ -301,6 +304,12 @@ static const CfgItem CFG_ITEMS[] = {
     {"dr_show_touch", CFG_BOOL, &AutoDrinker::show_touch_point},  {"dr_height", CFG_FLOAT, &AutoDrinker::ui_height},
     {"dr_off_x", CFG_FLOAT, &AutoDrinker::off_x},                 {"dr_off_y", CFG_FLOAT, &AutoDrinker::off_y},
     {"dr_hold_ms", CFG_INT, &AutoDrinker::hold_ms},               {"dr_jitter_px", CFG_INT, &AutoDrinker::jitter_px},
+    // 自动交互(修机/开门/治疗)
+    {"ai_enabled", CFG_BOOL, &AutoInteract::enabled},             {"ai_show_touch", CFG_BOOL, &AutoInteract::show_touch_point},
+    {"ai_prog_max", CFG_FLOAT, &AutoInteract::prog_max},          {"ai_angle", CFG_FLOAT, &AutoInteract::max_angle_deg},
+    {"ai_gen_h2", CFG_FLOAT, &AutoInteract::gen_height},   // 2026-12-02 默认值 15→13，换键名让旧存档的 15 不再盖掉           {"ai_switch_h", CFG_FLOAT, &AutoInteract::switch_height},
+    {"ai_off_x", CFG_FLOAT, &AutoInteract::off_x},                {"ai_off_y", CFG_FLOAT, &AutoInteract::off_y},
+    {"ai_hold_ms", CFG_INT, &AutoInteract::hold_ms},              {"ai_jitter_px", CFG_INT, &AutoInteract::jitter_px},
     // 窗口
     {"win_main_x", CFG_FLOAT, &cfg_main_x}, {"win_main_y", CFG_FLOAT, &cfg_main_y},
     {"win_tree_x", CFG_FLOAT, &cfg_tree_x}, {"win_tree_y", CFG_FLOAT, &cfg_tree_y},
@@ -1598,6 +1607,8 @@ void read_thread(long int PD1,long int PD2,long int PD3)
     AutoMusician::start();
     // 调酒师自动给酒：读 UIBattle.inter_widget_info 里给酒按钮(118)的可见/可点，30ms 一轮(见 AutoDrinker.h)
     AutoDrinker::start();
+    // 自动交互：修机/开门/治疗按钮，跑步+朝目标+监管 4 米外+每个目标一次，16ms 一轮(见 AutoInteract.h)
+    AutoInteract::start();
 
     while (MatrixOffset==0||ArrayaddrOffset==0)
     {
@@ -2903,6 +2914,27 @@ void Draw_Main(ImDrawList *Draw){
             Draw->AddLine({tp.x - 12, tp.y}, {tp.x + 12, tp.y}, col, 2.0f);
             Draw->AddLine({tp.x, tp.y - 12}, {tp.x, tp.y + 12}, col, 2.0f);
             Draw->AddText({tp.x + 42, tp.y - 12}, col, sel ? T("给酒(选中)", "Wine (target)") : T("给酒", "Wine"));
+        }
+    }
+    // 自动交互的预测点击点(绿=待按可点、灰=不可点或已按过；选中的加粗)：对着游戏按钮调密码机/开关挂点高度和 X/Y 微调
+    if (AutoInteract::show_touch_point) {
+        const AutoInteract::View iv = AutoInteract::view();
+        for (int i = 0; iv.active && i < iv.n; i++) {
+            const AutoInteract::Btn &b = iv.b[i];
+            if (!b.scene) continue;
+            float p[3], sx, sy;
+            if (!AutoInteract::socket_world(b.kind, b.scene, p)) continue;
+            if (!AutoInteract::tap_point(matrix, px, py, p, sx, sy)) continue;
+            ImColor col = (b.on && b.arm == 0) ? ImColor(80, 255, 120, 255) : ImColor(150, 150, 150, 255);
+            ImVec2 tp(sx, sy);
+            Draw->AddCircle(tp, 36.0f, col, 32, b.sel ? 5.0f : 2.5f);
+            if (AutoInteract::jitter_px > 0) Draw->AddCircle(tp, (float)AutoInteract::jitter_px, ImColor(255, 255, 0, 255), 24, 2.0f);
+            Draw->AddLine({tp.x - 12, tp.y}, {tp.x + 12, tp.y}, col, 2.0f);
+            Draw->AddLine({tp.x, tp.y - 12}, {tp.x, tp.y + 12}, col, 2.0f);
+            char lb[48];
+            snprintf(lb, sizeof(lb), "%s%s", T(AutoInteract::KIND_CN[b.kind], AutoInteract::KIND_EN[b.kind]),
+                     b.arm == 1 ? T("(已按过)", " (used)") : b.arm == 2 ? T("(确认中)", " (confirming)") : "");
+            Draw->AddText({tp.x + 42, tp.y - 12}, col, lb);
         }
     }
 
@@ -4980,6 +5012,9 @@ void Layout_tick_UI(bool *main_thread_flag) {
             ImGui::Checkbox(T("红蝶/鹿头 技能预判##pallet_dash", "Red Butterfly / Bane skill predict##pallet_dash"), &AutoPallet::dash_on);
             help_marker("红蝶刹那生灭、鹿头钩墙飞行时，按技能路线算出他什么时候经过板子，按当前网络延迟提前放板。余量和延迟在「详细设置」里",
                         "For Red Butterfly's dash and Bane's chain fly, compute when the path crosses the pallet and tap ahead by the current network delay. Margin and delay are in Settings");
+            ImGui::Checkbox(T("小丑零帧板##pallet_zero", "Smiley Face zero-frame##pallet_zero"), &AutoPallet::zero_on);
+            help_marker("小丑火箭冲刺朝板子冲来时，让板子在他快到板前(锯板线 20 单位附近、进砸中区之前)开始倒：火箭撞板被吃掉，不晕他、我也不挨刀。时机参数在「详细设置」",
+                        "When the rocket dash heads at the pallet, start the drop just before he reaches it (near the 20-unit saw line, before the hit zone): the rocket breaks the pallet, no stun and no hit on you. Timing is in Settings");
 
             ImGui::Checkbox(T("僵直补砸##pallet_stiff", "Wait out hunter recovery##pallet_stiff"), &AutoPallet::stiff_on);
             help_marker("监管在空刀后摇/擦刀/眩晕/小丑冲刺收尾时，只要在完整砸中区里就拖到僵直快结束才砸。会接管时板子框变绿并倒计时",
@@ -5015,6 +5050,18 @@ void Layout_tick_UI(bool *main_thread_flag) {
             if (sub_fold("自动挣扎", "Auto Struggle", "sf_struggle", AutoStruggle::enabled, AutoStruggle::enabled && svr_battle, false)) {
             ImGui::Checkbox(T("开启##auto_struggle", "Enable##auto_struggle"), &AutoStruggle::enabled);
             settings_button("struggle");
+            ImGui::TreePop();
+            }
+
+            // 自动交互：修机/开门/治疗按钮亮了就点一下(只在跑步且朝目标跑、监管 4 米外；同一目标走出范围前只按一次)，默认关
+            if (sub_fold("自动交互", "Auto Interact", "sf_interact", AutoInteract::enabled, AutoInteract::enabled && svr_battle, false)) {
+            ImGui::Checkbox(T("开启##auto_interact", "Enable##auto_interact"), &AutoInteract::enabled);
+            settings_button("interact");
+            help_marker("修机/开门/治疗：只在跑步、朝着目标跑(夹角上限在详细设置，默认 60°)、所有监管都在 4 米外时点一下，两次至少隔 3 秒。"
+                        "同一个目标按进去后(包括你手动按的)不再自动按，走出它的按钮范围再回来才重新算，所以想走时不会被按回去",
+                        "Fix / open gate / heal: tap only while running toward the target (within 60°) with every hunter beyond 4 m, at most once per 3 s. "
+                        "After you are in (auto or manual), that target is not tapped again until you leave its button range and come back");
+            ImTextT("状态: %s", "Status: %s", AutoInteract::status_text());
             ImGui::TreePop();
             }
         }
@@ -5205,6 +5252,25 @@ static void draw_settings_window()
         ImTextT("状态: %s", "Status: %s", AutoDrinker::status_text());
     }
 
+    // 自动交互：密码机进度上限、按钮位置(密码机/开关挂点高度是先验值，要上机对；治疗按钮用调酒师那套挂点)
+    if (settings_section("自动交互", "Auto Interact", "interact")) {
+        ImGui::SliderFloat(T("密码机进度上限##ai_pm", "Cipher progress limit##ai_pm"), &AutoInteract::prog_max, 0.0f, 100.0f, "%.0f");
+        help_marker("密码机进度超过这个值就不自动修(留给你自己卡 99)", "Don't auto-fix a cipher above this progress (leave 99% holds to you)");
+        ImGui::SliderFloat(T("朝向夹角上限(°)##ai_ang", "Max heading angle (deg)##ai_ang"), &AutoInteract::max_angle_deg, 30.0f, 120.0f, "%.0f");
+        help_marker("移动方向和指向目标的方向夹角不超过这个值才按；越小越要正对着跑过去，越大越容易路过时被按上",
+                    "Only tap when your movement is within this angle of the direction to the target; smaller = must head straight at it, larger = easier to trigger when passing by");
+        ImGui::Checkbox(T("显示触摸点##ai_tp", "Show Touch Point##ai_tp"), &AutoInteract::show_touch_point);
+        help_marker("在每个修机/开门/治疗按钮上画预测点击点，对着游戏按钮调下面的高度和微调。不开自动也能看",
+                    "Draw the predicted tap point on each fix/gate/heal button; tune the heights and offsets below against the game's buttons. Works with auto off");
+        ImGui::SliderFloat(T("密码机挂点高度##ai_gh", "Cipher socket height##ai_gh"), &AutoInteract::gen_height, 0.0f, 40.0f, "%.1f");
+        ImGui::SliderFloat(T("开关挂点高度##ai_sh", "Gate switch socket height##ai_sh"), &AutoInteract::switch_height, 0.0f, 40.0f, "%.1f");
+        ImGui::SliderFloat(T("X 微调##ai_ox", "X offset##ai_ox"), &AutoInteract::off_x, -300.0f, 300.0f, "%.0f");
+        ImGui::SliderFloat(T("Y 微调##ai_oy", "Y offset##ai_oy"), &AutoInteract::off_y, -300.0f, 300.0f, "%.0f");
+        ImGui::SliderInt(T("按住(ms)##ai_hold", "Hold (ms)##ai_hold"), &AutoInteract::hold_ms, 10, 120);
+        ImGui::SliderInt(T("位置随机(px)##ai_jp", "Jitter (px)##ai_jp"), &AutoInteract::jitter_px, 0, 40);
+        ImTextT("状态: %s", "Status: %s", AutoInteract::status_text());
+    }
+
     // 自动盖板：放板按钮的触摸点、点击手感(触发宽度/预判在主菜单)
     if (settings_section("自动盖板", "Auto Pallet", "pallet")) {
         ImGui::Checkbox(T("显示触摸点##pallet_tp", "Show Touch Point##pallet_tp"), &AutoPallet::show_touch_point);
@@ -5222,6 +5288,17 @@ static void draw_settings_window()
         ImGui::SliderInt(T("红蝶/鹿头 余量(ms)##pallet_dm", "Skill predict margin (ms)##pallet_dm"), &AutoPallet::dash_margin_ms, 0, 300);
         help_marker("让板子在他进区前多少毫秒开始倒。点早了有游戏 1.1 秒检测窗兜着，点晚就穿过去了，宁大勿小",
                     "How long before he enters the zone the pallet should start falling. Early is covered by the game's 1.1 s check window; late means he passes through");
+        ImGui::SeparatorText(T("小丑零帧板", "Smiley Face zero-frame"));
+        ImGui::SliderInt(T("比锯板线提前(ms)##pallet_zl", "Before saw line (ms)##pallet_zl"), &AutoPallet::zero_lead_ms, -100, 300);
+        help_marker("服务端开始倒板的时刻比他到锯板线(离板 20 单位)早多少毫秒。越大越安全但他越可能看见转弯；负数 = 他过了锯板线才倒(更像 0 帧，余量变小)。"
+                    "日志 [零帧] #N 结果：被毁且没砸中 = 成功；砸中 = 放晚了(调大)；倒了没毁 = 他没撞/转弯了(调小)",
+                    "How many ms before he reaches the saw line (20 units from the pallet) the server should start the drop. Larger = safer but he may see it and turn; "
+                    "negative = drop after he crosses the line (closer to zero-frame, less margin). Log [零帧] result: destroyed & no stun = success; stunned = too late (raise); dropped but not destroyed = he turned (lower)");
+        ImGui::SliderInt(T("进区前安全(ms)##pallet_zs", "Safety before zone (ms)##pallet_zs"), &AutoPallet::zero_safe_ms, 0, 150);
+        help_marker("无论上面怎么设，服务端倒板都不晚于他进砸中区前这么多毫秒(进区后是赛跑：可能晕他但我也挨刀)",
+                    "Whatever the setting above, the drop starts at least this long before he enters the hit zone (inside it's a race: stun, but you get hit too)");
+        ImGui::Checkbox(T("来不及零帧时照常砸(换晕)##pallet_zfb", "Too late: tap anyway (trade)##pallet_zfb"), &AutoPallet::zero_fallback);
+        ImGui::TextDisabled("%s", T("火箭速度(单位/秒)：1312 87/98  1322 108/119  1352 75/85(无/有加速零件)", "Rocket speed (u/s): 1312 87/98  1322 108/119  1352 75/85 (without/with speed part)"));
         if (AutoPallet::g_net_ms >= 0.f)
             ImTextT("延迟 %.0fms + 开销 %.0fms(样本%d) = 提前 %.0fms", "Ping %.0fms + overhead %.0fms (%d samples) = lead %.0fms",
                     AutoPallet::g_net_ms, AutoPallet::net_c(), AutoPallet::net_c_samples(), AutoPallet::net_w());

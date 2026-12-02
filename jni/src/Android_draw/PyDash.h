@@ -10,7 +10,8 @@
 //   位置 = 钩中点 − 朝向 × min(剩余距离, z(τ))，z = 配表 chain_socket_track['recycle_collision_chain'] 链尖到他的距离，
 //   动作 1.6 倍速播放；高度不变；撞到东西就停。钩中点 = 服务端 get_hit_col_skill_args 里的 hit_pos(tuple)，
 //   客户端 VSkillClaspStop.cast 从技能参数取它。先读 st_params['hit_pos']，读不到读 skill_dict[技能].hit_pos(vector)。
-//   ⚠ z(τ) 从哪一刻开始数(hit_collision_chain 先播 100 动作毫秒)是推断，CHAIN_START_MS，看日志「实际开始移动」纠正
+//   收链从 st_params['start_time']×1000 那一动作毫秒开始播(服务端发的，≈ 链长等于钩中距离的那帧)，读不到按钩中距离反查(chain_anim_for)。
+//   进 1415 后 70ms 开始收链(配表 c_actions)，服务端 33ms 一跳(见 SRV_TICK_MS)。客户端画面上的开始时刻会抖(两条消息分别到达)，不拿它校准
 // 红蝶(1612 普通 / 1617、1618 强化 = 刹那生灭)：SkillMouthDash.dash_to_target 每帧朝目标直线飞，不做碰撞，
 //   飞到离目标 24 内结束、落点 ≈ 目标前 10。速度 = speed_real × buff：般若相 base_speed 54(1611 arg12)，
 //   buff 1601 速度倍率 3.0(1612)、1603 5.0(1617/1618)，加算叠加(MoveSpeedMgr._get_buff_speed_scale) ⇒ 162 / 270 单位/秒。
@@ -29,18 +30,29 @@ namespace PyDash {
 // CHAIN_THROW = 鹿头出钩(1413/1423/1453 cast_chain)：钩子还在飞，用碰撞网格沿出钩方向打射线判"会不会钩中墙、钩在多远"，
 // 服务端 LSkillClaspThrow.tick_clasp 就是这么判的(hit_by_ray_offset_new，静态场景)，墙是死的所以能提前算准；钩不钩得到人算不准(不管)。
 // 从 1415 才开始算来不及：11-28 上机看到 1415 后 162ms 他就进区了，W≈200
-enum Kind { NONE = 0, BUTTERFLY = 1, CHAIN = 2, CHAIN_THROW = 3 };
+enum Kind { NONE = 0, BUTTERFLY = 1, CHAIN = 2, CHAIN_THROW = 3, SAW = 4 };
 
 static const int ST_CHANNEL = 47;
 static const int BUTTERFLY_IDS[] = {1612, 1617, 1618};
 static const int CHAIN_IDS[]     = {1415, 1425, 1455};
 static const int THROW_IDS[]     = {1413, 1423, 1453};
+// 小丑火箭冲刺(2026-12-03，零帧板用)：三个冲刺技能都在状态 47。速度 = 基础 54 × buff(MoveSpeedMgr._get_buff_speed_scale：
+// speed_addition_accum 的加算 1+Σ(r−1)，其余连乘)。1312 buff1 1.62 / 1322 buff2 2.0 / 1352 buff11 1.55(零件 19 不消耗版，另带 buff9 ×0.9)；
+// 加速零件(creature 17 → enhance 3 → skill_modify 1011：冲刺时加 buff10 1.2 加算)再 +0.2。见 auto-pallet.md「火箭速度」
+static const int   SAW_IDS[]      = {1312, 1322, 1352};
+static const float SAW_BASE       = 54.f;          // 小丑 pid 2 move_speed
+static inline void saw_speeds(int skill, float &v0, float &v1)   // v0 = 没有加速零件、v1 = 有，单位/秒
+{
+    float acc = skill == 1322 ? 2.0f : skill == 1352 ? 1.55f : 1.62f;
+    float mul = skill == 1352 ? 0.9f : 1.0f;
+    v0 = SAW_BASE * acc * mul;
+    v1 = SAW_BASE * (acc + 0.2f) * mul;
+}
 
-// ---- 出钩：配表 1413 c_actions ('0','cast_chain',1.6) ('357','extend_chain',1.6)；extend_chain 链尖 z 0→333.3 动作毫秒 33.26→208.02(近似匀速)，
-// 链长 max_dis = int(208.02)；超过还没碰到 = 空钩(1416)。链尖高度约 +10.9。服务端每 tick 往前多看 1/30 秒(tick_clasp(now+1/30))
-static float       THROW_EXT_START_MS = 357.f;   // ⚠ 357 按真实毫秒理解(11-28 那次 1413 持续 552ms ≈ 357 + 208/… 钩在最远处)，看日志「出钩 实际」纠正
-static const float THROW_Z0 = 33.26f, THROW_Z_PER_ANIM_MS = (208.02f - 33.26f) / 333.3f;
-static const float THROW_MAX = 208.f, THROW_H = 10.9f, THROW_LOOKAHEAD_MS = 16.f, THROW_RAY_R = 1.f;
+// ---- 出钩：链长 max_dis = int(208.02)(配表 extend_chain 末帧)，超过还没碰到墙 = 空钩(1416)。链尖高度约 +10.9。
+// 进 1415 = 1413 整段播完(不是钩中那一刻)，时长从本段 st_params 读(同 PyStiff::phase_ms)，读不到按 540
+static const float THROW_MAX = 208.f, THROW_H = 10.9f, THROW_RAY_R = 1.f;
+static const float THROW_DUR_DEFAULT_MS = 540.f, THROW_TICK_PAD_MS = 16.f;
 
 static WaxAim::ColMesh g_mesh;                 // 盖板线程自己的一份(WaxAim 那份只给蜡像师线程)
 static char    g_mesh_status[96] = "";
@@ -48,7 +60,11 @@ static int     g_mesh_scene = -2;      // -2 = 还没试过
 
 // ---- 游戏常数(配表/代码原值) ----
 static const float CHAIN_ANIM_RATE  = 1.6f;      // 1415 c_actions 'hit_collision_chain'/'recycle_collision_chain' 的播放倍速
-static float       CHAIN_START_MS   = 62.f;      // 进 1415 后多久开始播收链(hit_collision_chain 100 动作毫秒 / 1.6)，推断
+// 服务端时间线(11-28 反编译+配表)：配表 c_actions 把收链排在 1415 开始后 70ms(RECYCLE_DELAY_MS)，tick_delay_creature 每逻辑帧
+// 查一次 → 帧对齐时 +100ms 才播；拉人是 cast 起 1/30s 的重复定时器(SRV_TICK_MS)，每跳把他瞬移到曲线下一点，两跳之间不动。
+// 帧对不对齐是推断，所以两种都算(RECYCLE_EARLY_MS=70 / RECYCLE_LATE_MS=100)，进区取早的、出区取晚的(宁早勿晚)
+static const float SRV_TICK_MS      = 1000.f / 30.f;
+static const float RECYCLE_EARLY_MS = 70.f, RECYCLE_LATE_MS = 100.f;
 static const float CHAIN_MIN_Z      = 6.f;       // 收链末尾 z 会到负数，但人会被墙挡住；最近只算到钩中点前这么远
 static const float BUTTERFLY_BASE   = 54.f;      // 般若相 base_speed
 static const float BUTTERFLY_STOP   = 10.f;      // 落点在目标前 dash_force_stop_dis
@@ -73,8 +89,16 @@ struct Event {
     int64_t target_uid = -1;
     bool    moved_logged = false;
     bool    why_logged = false;   // 重试 100ms 后还读不到，再记一次原因
-    // CHAIN_THROW：射线算出来的钩中距离(-1 = 空钩/算不出)、预计进 1415 的时刻(看到出钩后 ms)、出钩方向
-    float   throw_d = -1.f, throw_th = -1.f, throw_f[2] = {0, 0}, throw_raw_f[2] = {0, 0};
+    // CHAIN_THROW：射线算出来的钩中距离(-1 = 空钩/算不出)、预计进 1415 的时刻(看到出钩后 ms)、出钩方向、本段时长(st_params)
+    float   throw_d = -1.f, throw_th = -1.f, throw_f[2] = {0, 0}, throw_raw_f[2] = {0, 0}, throw_dur = -1.f;
+    // CHAIN：收链动画从第几动作毫秒开始播(服务端 st_params['start_time'] × 1000)，-1 = 没读到，按钩中距离反查
+    float   chain_a0 = -1.f;
+    // CHAIN 路线怎么算：收链开始时刻(看到 1415 后 ms)、cont = 连续曲线(只给日志对照"两跳之间跳过")，否则按服务端 33ms 一跳
+    float   chain_r = RECYCLE_EARLY_MS;
+    bool    chain_cont = false;
+    // CHAIN_THROW：链子已确认钩中墙(服务端撞墙广播 CLASP SYNC_STATE → 客户端 clasp_unit.hit_col=True)，看到出钩后 ms；-1 = 还没
+    float   hook_ms = -1.f;
+    bool    hook_false_seen = false;   // 这段里见过 hit_col=False(防上一钩残留的 True 被当成这一钩)
 };
 
 struct Track {
@@ -83,6 +107,9 @@ struct Track {
     double   enter = 0;
     Event    ev;
     Event    last_throw;               // 上一段出钩(1415 开始时拿来跟实际对照)
+    // 钩墙飞行轨迹(看到 1415 后 ms, 离钩中点的水平距离)，段结束时打一行跟模型对照
+    float    traj_t[64], traj_z[64];
+    int      traj_n = 0;
 };
 static Track g_tracks[4];
 
@@ -251,17 +278,6 @@ static void type_name(uint64_t o, char *out, size_t cap)
     for (size_t i = 0; i < cap && out[i]; i++) if ((unsigned char)out[i] < 0x20 || (unsigned char)out[i] > 0x7e) { out[i] = 0; break; }
 }
 
-// st_params 的全部键名(日志用)
-static void dict_keys(const PyCore::Dict &p, char *out, size_t cap)
-{
-    size_t n = 0; out[0] = 0;
-    for (int64_t i = 0; i < p.n_entries && n + 2 < cap; i++) {
-        char k[40];
-        if (!PyCore::read_str(getPtr64(PyCore::key_slot(p, i)), k, sizeof(k))) continue;
-        n += snprintf(out + n, cap - n, "%s%s", n ? "," : "", k);
-    }
-}
-
 // unit.skill_mgr.skill_dict[skill]
 static uint64_t skill_obj(uint64_t inst, int skill)
 {
@@ -285,14 +301,23 @@ static bool chain_target(uint64_t inst, int skill, const PyCore::Dict *p, Event 
         int64_t i = PyCore::find_key_in(*p, "hit_pos", -1);
         if (i >= 0 && read_seq3(PyCore::value_slot(*p, i), e.target)) { e.target_src = 1; return true; }
     }
-    static int64_t i_hp = -1;
-    PyCore::InstView sv;
+    static int64_t i_hp = -1, i_vis = -1, i_vhp = -1;
+    PyCore::InstView sv, vv;
     bool ok = false;
     uint64_t so = skill_obj(inst, skill);
     if (!so) return false;
     if (!PyCore::inst_view(so, sv)) { set_why("技能对象的属性表读不到"); return false; }
     uint64_t hp = PyCore::inst_attr(sv, i_hp, "hit_pos", ok);
-    if (!ok) { set_why("技能对象上没有 hit_pos"); return false; }
+    if (!ok) {                                            // 钩中点在表现层：VSkillClaspStop.cast 把 args['hit_pos'] 存成 self.hit_pos(vector)
+        uint64_t vis = PyCore::inst_attr(sv, i_vis, "visual", ok);
+        if (!ok || !PyCore::inst_view(vis, vv)) { set_why("技能对象上没有 hit_pos，也读不到 visual"); return false; }
+        uint64_t vhp = PyCore::inst_attr(vv, i_vhp, "hit_pos", ok);
+        if (!ok) { set_why("技能对象和 visual 上都没有 hit_pos"); return false; }
+        if (read_vec_pos(vhp, e.target)) { e.target_src = 5; return true; }
+        char tn[48]; type_name(vhp, tn, sizeof(tn));
+        snprintf(g_why, sizeof(g_why), "visual.hit_pos 类型=%s 读不成坐标", tn);
+        return false;
+    }
     if (read_vec_pos(hp, e.target)) { e.target_src = 2; return true; }
     if (read_seq3(PyCore::inst_value_slot(sv, i_hp), e.target)) { e.target_src = 2; return true; }   // 万一存的是 tuple
     char tn[48]; type_name(hp, tn, sizeof(tn));
@@ -343,12 +368,12 @@ static bool butterfly_target(uint64_t inst, int skill, const PyCore::Dict *p, co
 
 static const char *kind_name(Kind k)                     // 日志用
 {
-    return k == BUTTERFLY ? "红蝶刹那生灭" : k == CHAIN ? "鹿头钩墙" : k == CHAIN_THROW ? "鹿头出钩" : "-";
+    return k == BUTTERFLY ? "红蝶刹那生灭" : k == CHAIN ? "鹿头钩墙" : k == CHAIN_THROW ? "鹿头出钩" : k == SAW ? "小丑火箭" : "-";
 }
 static const char *kind_label(Kind k)                    // 界面用
 {
     return k == BUTTERFLY ? T("红蝶刹那生灭", "Red Butterfly dash") : k == CHAIN ? T("鹿头钩墙", "Bane chain fly")
-         : k == CHAIN_THROW ? T("鹿头出钩", "Bane chain throw") : "-";
+         : k == CHAIN_THROW ? T("鹿头出钩", "Bane chain throw") : k == SAW ? T("小丑火箭", "Smiley Face rocket") : "-";
 }
 
 // 出钩：按当前朝向打链子射线，得钩中点和预计进 1415 的时刻。每轮重算(链子飞行中跟着他的朝向走，ClaspUnit.tick)
@@ -364,24 +389,78 @@ static void throw_compute(Event &e, uint64_t body)
     float D = throw_ray(e.start, fx, fy);
     if (D < 0.f) { set_why("空钩(链长内没有墙)"); return; }
     e.throw_d = D;
-    float anim = D > THROW_Z0 ? (D - THROW_Z0) / THROW_Z_PER_ANIM_MS : 0.f;
-    e.throw_th = THROW_EXT_START_MS + anim / CHAIN_ANIM_RATE - THROW_LOOKAHEAD_MS;
+    // 进 1415 的时刻跟钩中距离无关：钩子早早钩中墙也要等 1413 整段播完才接 1415(11-28 上机：D=60/124/144 时 1413 都持续 532~559ms，
+    // 本段 time 参数 521ms)。所以按本段时长 + 半个服务端 tick(33ms 一跳的取整)
+    e.throw_th = (e.throw_dur > 0.f ? e.throw_dur : THROW_DUR_DEFAULT_MS) + THROW_TICK_PAD_MS;
     e.target[0] = e.start[0] + fx * D; e.target[1] = e.start[1] + fy * D; e.target[2] = e.start[2];
     e.target_ok = true;
 }
 
-// 1415 读到真钩中点时：跟上一段出钩的预测对照(钩中时刻/距离/方向)，并给朝向正负号投一票
-static void compare_throw(Track &k, int64_t now)
+// 1415 开始时：钩中点优先读技能对象，读不到就用上一段出钩射线算出来的那个点；顺带对照出钩预测
+static void throw_to_chain(Track &k, int64_t now)
 {
-    const Event &t = k.last_throw, &e = k.ev;
-    if (t.kind != CHAIN_THROW || now - t.seen_ms > 2000 || !e.target_ok || !t.start_ok) return;
+    const Event &t = k.last_throw;
+    Event &e = k.ev;
+    if (t.kind != CHAIN_THROW || now - t.seen_ms > 2000 || !t.start_ok) return;
+    if (!e.target_ok && t.target_ok) {
+        e.target[0] = t.target[0]; e.target[1] = t.target[1]; e.target[2] = t.target[2];
+        e.start[0] = t.start[0]; e.start[1] = t.start[1]; e.start[2] = t.start[2]; e.start_ok = true;
+        e.target_ok = true; e.target_src = 4;
+    }
     float dx = e.target[0] - t.start[0], dy = e.target[1] - t.start[1];
     float D = sqrtf(dx * dx + dy * dy);
-    if (D > 1.f) vote_forward((t.throw_raw_f[0] * dx + t.throw_raw_f[1] * dy) / D, "钩中点");
-    printf("[冲刺] 出钩 实际 进1415=看到出钩后%lldms(预测%.0f) 钩中距离=%.0f(预测%.0f) 方向余弦=%.2f\n",
-           (long long)(e.seen_ms - t.seen_ms), t.throw_th, D, t.throw_d,
-           D > 1.f ? (t.throw_f[0] * dx + t.throw_f[1] * dy) / D : 0.f);
+    if (e.target_src != 4 && D > 1.f) vote_forward((t.throw_raw_f[0] * dx + t.throw_raw_f[1] * dy) / D, "钩中点");
+    printf("[冲刺] 出钩 实际 进1415=看到出钩后%lldms(预测%.0f，本段时长%.0f) 钩中%s 距离=%.0f(射线%.0f) hit_col确认=%s%.0fms\n",
+           (long long)(e.seen_ms - t.seen_ms), t.throw_th, t.throw_dur,
+           e.target_src == 4 ? "点用出钩射线" : "点读到", D, t.throw_d,
+           t.hook_ms >= 0.f ? "看到出钩后" : (t.hook_false_seen ? "一直False " : "读不到/一直True ") , t.hook_ms);
     fflush(stdout);
+}
+
+// 链子钩中墙了没有：unit.clasp_unit.hit_col(BattleEvent CLASP SYNC_STATE → ClaspUnit.set_clasp_state)。1 = True，0 = 别的值，-1 = 读不到
+static int clasp_hit_col(uint64_t inst)
+{
+    static int64_t i_cu = -1, i_hc = -1;
+    PyCore::InstView v, cv;
+    bool ok = false;
+    if (!PyCore::inst_view(inst, v)) return -1;
+    uint64_t cu = PyCore::inst_attr(v, i_cu, "clasp_unit", ok);
+    if (!ok || !PyCore::inst_view(cu, cv)) return -1;
+    uint64_t hc = PyCore::inst_attr(cv, i_hc, "hit_col", ok);
+    if (!ok) return -1;
+    return hc == PyRoot::g_true ? 1 : 0;
+}
+
+// 钩墙段结束时打一行：每 ~15ms 一个点「看到后ms:实际离钩点/模型离钩点」，直接看模型哪一段快了慢了
+static bool pos_at(const Event &e, float t_ms, float out[3], bool &done);
+static void print_traj(Track &k)
+{
+    const Event &e = k.ev;
+    if (e.kind != CHAIN || k.traj_n < 2 || !e.target_ok || !e.start_ok) { k.traj_n = 0; return; }
+    float dx = e.target[0] - e.start[0], dy = e.target[1] - e.start[1];
+    char buf[1100]; size_t p = 0; buf[0] = 0;
+    for (int i = 0; i < k.traj_n && p + 24 < sizeof(buf); i++) {
+        float P[3]; bool done = false, ok = pos_at(e, k.traj_t[i], P, done);
+        float mx = P[0] - e.target[0], my = P[1] - e.target[1];
+        p += snprintf(buf + p, sizeof(buf) - p, " %.0f:%.0f/%.0f", k.traj_t[i], k.traj_z[i], ok ? sqrtf(mx * mx + my * my) : -1.f);
+    }
+    printf("[冲刺] 鹿头轨迹 钩中距离=%.0f 收链起点=%.0f(%s) 钩中点来源=%d 看到后ms:实际/模型离钩点%s\n", sqrtf(dx * dx + dy * dy),
+           e.chain_a0, e.chain_a0 >= 0.f ? "start_time" : "反查", e.target_src, buf);
+    fflush(stdout);
+    k.traj_n = 0;
+}
+
+// 每轮记一个轨迹点(钩墙段、钩中点已知时)
+static void track_traj(uint64_t inst, int64_t now, const float *H)
+{
+    if (!H) return;
+    Track &k = track_of(inst);
+    const Event &e = k.ev;
+    if (e.kind != CHAIN || !e.target_ok || k.traj_n >= 64) return;
+    float t = (float)(now - e.seen_ms);
+    if (k.traj_n > 0 && t - k.traj_t[k.traj_n - 1] < 15.f) return;
+    float dx = H[0] - e.target[0], dy = H[1] - e.target[1];
+    k.traj_t[k.traj_n] = t; k.traj_z[k.traj_n] = sqrtf(dx * dx + dy * dy); k.traj_n++;
 }
 
 // 这个监管(PySelf 的 unit 实例)现在在不在红蝶冲刺 / 鹿头钩墙飞行里。H = 他此刻的位置(场景对象读的)
@@ -410,6 +489,7 @@ static Event update(uint64_t inst, uint64_t body, int64_t now, const float *H, c
     const bool fresh = k.ok_ms && now - k.ok_ms <= 60;
     if (!has47) {
         if (k.ev.kind != NONE) { printf("[冲刺] 结束 %s 技能=%d 持续=%lldms\n", kind_name(k.ev.kind), k.ev.skill, (long long)(now - k.ev.seen_ms)); fflush(stdout); }
+        print_traj(k);
         k.ev = Event(); k.ok_ms = now; k.enter = 0;
         return none;
     }
@@ -431,6 +511,7 @@ static Event update(uint64_t inst, uint64_t body, int64_t now, const float *H, c
 
     if (enter != k.enter) {                               // 新的一段 47
         if (k.ev.kind != NONE) { printf("[冲刺] 结束 %s 技能=%d 持续=%lldms\n", kind_name(k.ev.kind), k.ev.skill, (long long)(now - k.ev.seen_ms)); fflush(stdout); }
+        print_traj(k);
         if (k.ev.kind == CHAIN_THROW) k.last_throw = k.ev;
         k.ev = Event();
         k.enter = enter;
@@ -439,7 +520,7 @@ static Event update(uint64_t inst, uint64_t body, int64_t now, const float *H, c
         int64_t ix = PyCore::find_key_in(p, "skill_id", -1);
         if (ix < 0 || !PyCore::read_int(getPtr64(PyCore::value_slot(p, ix)), skill)) { k.enter = 0; return none; }
         Kind kind = in_ids(BUTTERFLY_IDS, 3, (int)skill) ? BUTTERFLY : in_ids(CHAIN_IDS, 3, (int)skill) ? CHAIN
-                  : in_ids(THROW_IDS, 3, (int)skill) ? CHAIN_THROW : NONE;
+                  : in_ids(THROW_IDS, 3, (int)skill) ? CHAIN_THROW : in_ids(SAW_IDS, 3, (int)skill) ? SAW : NONE;
         k.ok_ms = now;
         if (kind == NONE) return none;                    // 别的技能：记住 enter，这一段不再重读参数
         Event &e = k.ev;
@@ -447,22 +528,34 @@ static Event update(uint64_t inst, uint64_t body, int64_t now, const float *H, c
         if (H) { e.start[0] = H[0]; e.start[1] = H[1]; e.start[2] = H[2]; e.start_ok = true; }
         g_why[0] = 0;
         if (kind == CHAIN_THROW) {
+            if (clasp_hit_col(inst) == 0) e.hook_false_seen = true;
+            e.throw_dur = PyStiff::phase_ms(ST_CHANNEL, p);
             throw_compute(e, body);
-            printf("[冲刺] 开始 鹿头出钩 技能=%d 看到开头=%d 监管=(%.1f,%.1f,%.1f) 朝向=(%.2f,%.2f) %s 钩中距离=%.0f 预计进1415=%.0fms\n",
+            printf("[冲刺] 开始 鹿头出钩 技能=%d 看到开头=%d 监管=(%.1f,%.1f,%.1f) 朝向=(%.2f,%.2f) %s 钩中距离=%.0f 本段时长=%.0f 预计进1415=%.0fms\n",
                    e.skill, (int)fresh, e.start[0], e.start[1], e.start[2], e.throw_f[0], e.throw_f[1],
-                   e.target_ok ? "钩墙" : g_why, e.throw_d, e.throw_th);
+                   e.target_ok ? "钩墙" : g_why, e.throw_d, e.throw_dur, e.throw_th);
             fflush(stdout);
             return e;
         }
+        if (kind == SAW) {                                // 小丑火箭：没有目标，路线由零帧分支按实测方向/速度推(AutoPallet)
+            e.target_ok = true;                           // 不走"读不到目标"那套日志；pos_at 对 SAW 返回 false，红蝶/鹿头分支跳过它
+            float v0 = 0.f, v1 = 0.f; saw_speeds(e.skill, v0, v1);
+            printf("[冲刺] 开始 小丑火箭 技能=%d 看到开头=%d 监管=(%.1f,%.1f,%.1f) 表速度=%.1f/%.1f(无/有加速零件)\n",
+                   e.skill, (int)fresh, e.start[0], e.start[1], e.start[2], v0, v1);
+            fflush(stdout);
+            return e;
+        }
+        if (kind == CHAIN) {                              // 收链起始帧：服务端 get_hit_col_skill_args 发的 start_time(秒)
+            float st = 0.f;
+            if (PyStiff::param_num(p, "start_time", st, 0.0, 5.0)) e.chain_a0 = st * 1000.f;
+        }
         e.target_ok = kind == CHAIN ? chain_target(inst, e.skill, &p, e) : butterfly_target(inst, e.skill, &p, self_pos, self_uid, e);
+        if (kind == CHAIN) throw_to_chain(k, now);       // 技能对象上读不到 hit_pos(11-28 上机实测)，用出钩射线的钩中点
         printf("[冲刺] 开始 %s 技能=%d 看到开头=%d 监管=(%.1f,%.1f,%.1f) 目标%s=(%.1f,%.1f,%.1f) 来源=%d 目标uid=%lld 我uid=%lld\n",
                kind_name(kind), e.skill, (int)fresh, e.start[0], e.start[1], e.start[2], e.target_ok ? "" : "(读不到)",
                e.target[0], e.target[1], e.target[2], e.target_src, (long long)e.target_uid, (long long)self_uid);
-        if (kind == CHAIN && e.target_ok) compare_throw(k, now);
-        if (!e.target_ok) {
-            char keys[256]; dict_keys(p, keys, sizeof(keys));
-            printf("[冲刺]   读不到原因: %s ；st_params 键: %s\n", g_why[0] ? g_why : "-", keys);
-        }
+        if (kind == CHAIN) printf("[冲刺]   收链起点=%.0f动作ms(%s)\n", e.chain_a0, e.chain_a0 >= 0.f ? "服务端 start_time" : "没读到，按钩中距离反查");
+        if (!e.target_ok) printf("[冲刺]   读不到原因: %s\n", g_why[0] ? g_why : "-");
         fflush(stdout);
         return e;
     }
@@ -483,9 +576,17 @@ static Event update(uint64_t inst, uint64_t body, int64_t now, const float *H, c
             e.target_ok = true;
             printf("[冲刺] 补读到钩中点 来源=%d (%.1f,%.1f,%.1f) 晚了%lldms\n", e.target_src, e.target[0], e.target[1], e.target[2], (long long)(now - e.seen_ms));
             fflush(stdout);
-            compare_throw(k, now);
         }
     } else if (e.kind == CHAIN_THROW) {                   // 链子跟着他的朝向走：每轮重算，钩墙/空钩翻转或距离变了 8 以上记一行
+        if (e.hook_ms < 0.f) {                            // 钩中墙确认：要先见过 False 再变 True
+            const int hc = clasp_hit_col(inst);
+            if (hc == 0) e.hook_false_seen = true;
+            else if (hc == 1 && e.hook_false_seen) {
+                e.hook_ms = (float)(now - e.seen_ms);
+                printf("[冲刺] 钩中墙确认 hit_col=True 看到出钩后%.0fms 射线钩中距离=%.0f\n", e.hook_ms, e.throw_d);
+                fflush(stdout);
+            }
+        }
         float od = e.throw_d;
         throw_compute(e, body);
         if ((od < 0.f) != (e.throw_d < 0.f) || fabsf(od - e.throw_d) > 8.f) {
@@ -514,7 +615,18 @@ static float chain_z(float anim_ms)
         }
     return CHAIN_Z[CHAIN_Z_N - 1][1];
 }
-static inline float chain_end_ms() { return CHAIN_START_MS + CHAIN_Z[CHAIN_Z_N - 1][0] / CHAIN_ANIM_RATE; }
+// 链长第一次缩到 D 的动作毫秒：服务端 start_time 读不到时用它当收链起点(收链轨迹单调变短，开头 0~100 是平的 208)
+static float chain_anim_for(float D)
+{
+    if (D >= CHAIN_Z[0][1]) return 0.f;
+    for (int i = 1; i < CHAIN_Z_N; i++)
+        if (CHAIN_Z[i][1] <= D) {
+            float z0 = CHAIN_Z[i - 1][1], z1 = CHAIN_Z[i][1];
+            float r = z0 > z1 ? (z0 - D) / (z0 - z1) : 1.f;
+            return CHAIN_Z[i - 1][0] + r * (CHAIN_Z[i][0] - CHAIN_Z[i - 1][0]);
+        }
+    return CHAIN_Z[CHAIN_Z_N - 1][0];
+}
 
 static inline float butterfly_speed(int skill) { return BUTTERFLY_BASE * (skill == 1612 ? 3.0f : 5.0f); }   // 单位/秒
 
@@ -534,11 +646,16 @@ static bool pos_at(const Event &e, float t_ms, float out[3], bool &done)
         float D = sqrtf(dx * dx + dy * dy);
         if (D < 1.f) return false;
         float fx = dx / D, fy = dy / D;
-        float z = t_ms < CHAIN_START_MS ? CHAIN_Z[0][1] : chain_z((t_ms - CHAIN_START_MS) * CHAIN_ANIM_RATE);
+        // 服务端 LSkillClaspStop.hit_col_tick：back_time = start_time×1000 + 收链已播时长×1.6，每 33ms 把他拉到链尖对准钩中点的位置。
+        // 收链从 start_time 那一帧播(链长≈钩中距离)，不是从第 0 帧(满长 208)等链子缩到 D —— 旧算法因此把进区算晚 100~160ms
+        float a0 = e.chain_a0 >= 0.f ? e.chain_a0 : chain_anim_for(D);
+        float tq = e.chain_cont ? t_ms : floorf(t_ms / SRV_TICK_MS) * SRV_TICK_MS;   // t 时刻服务端最近一跳的时刻
+        float anim = a0 + (tq > e.chain_r ? (tq - e.chain_r) * CHAIN_ANIM_RATE : 0.f);
+        float z = chain_z(anim);
         if (z < CHAIN_MIN_Z) z = CHAIN_MIN_Z;
         if (z > D) z = D;
         out[0] = e.target[0] - fx * z; out[1] = e.target[1] - fy * z; out[2] = e.start[2];   // 高度不变(服务端 cur_butcher_pos.y = butcher_pos.y)
-        done = t_ms >= chain_end_ms();
+        done = anim >= CHAIN_Z[CHAIN_Z_N - 1][0];
         return true;
     }
     if (e.kind == BUTTERFLY) {
@@ -555,7 +672,7 @@ static bool pos_at(const Event &e, float t_ms, float out[3], bool &done)
     return false;
 }
 
-// 对照日志：他在我们画面上第一次离开起点 3 单位以上的时刻 vs 路线预测的时刻(校准 CHAIN_START_MS / 红蝶速度)。
+// 对照日志：他在我们画面上第一次离开起点 3 单位以上的时刻 vs 路线预测的时刻(红蝶速度；鹿头画面会抖，只作参考)。
 // 画面比服务端晚约半个延迟，所以实际值应比预测大 ≈ 延迟/2
 static void check_moved(uint64_t inst, int64_t now, const float *H)
 {

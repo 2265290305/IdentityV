@@ -147,6 +147,27 @@ static void end_phase(Track &k, int64_t now)
     k.state = 0;
 }
 
+// 监管当前的状态列表(state_machine._state)，返回个数，读不到返回 -1。给放板结果判定用(找 18/24 被板砸中)
+static int read_states(uint64_t inst, int *out, int cap)
+{
+    if (!PyCore::is_obj(inst)) return -1;
+    PyCore::InstView v, sv;
+    bool ok = false;
+    if (!PyCore::inst_view(inst, v)) return -1;
+    uint64_t sm = PyCore::inst_attr(v, g_i_sm, "state_machine", ok);
+    if (!ok || !PyCore::inst_view(sm, sv)) return -1;
+    uint64_t lst = PyCore::inst_attr(sv, g_i_state, "_state", ok);
+    int64_t n = 0; uint64_t items = 0;
+    if (!ok || !PyCore::read_list(lst, n, items) || n < 0 || n > 8) return -1;
+    int m = 0;
+    for (int64_t i = 0; i < n && m < cap; i++) {
+        int64_t s = 0;
+        if (!PyCore::read_int(getPtr64(items + i * 8), s)) return -1;
+        out[m++] = (int)s;
+    }
+    return m;
+}
+
 // 读这个监管(PySelf 的 unit 实例)现在是不是四类僵直、还剩多久
 static Result update(uint64_t inst, int64_t now)
 {

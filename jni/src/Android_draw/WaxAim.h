@@ -236,7 +236,7 @@ static float seg_obb_enter(const float *p, const float *q, const Box &bx, float 
 // ---------------- 碰撞网格：编译时嵌进可执行文件的资源包 ----------------
 // jni/src/res/wax_col.pak 由 analysis/wax/pack_col.py 生成(排位 9 张图的服务端 .scn_col + 服务端空气墙)，
 // 这里用 .incbin 原样塞进只读段，不用再往手机推文件。格式见 pack_col.py 文件头。
-// .incbin 的路径相对编译时的当前目录 = 工程根(1.bat 在工程根跑 ndk-build)。
+// .incbin 的路径相对编译时的当前目录 = 工程根(build.ps1 在工程根跑 ndk-build)。
 // ⚠ 只换了 .pak 而没改源码时 ndk-build 不会重编 draw_Gui.o，要么改一下这个文件，要么删 obj/ 再编
 __asm__(
     ".section .rodata.wax_col,\"a\",%progbits\n"

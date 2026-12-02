@@ -112,7 +112,7 @@ IdentityV/
 ├── USAGE.md                       This file (English)
 ├── README.md                      Project notes + disclaimer
 ├── SKILL.md                       Memory-analysis handbook (methodology, no target constants)
-├── 1.bat                          One-click build (randomizes module name / opt level / entropy, then ndk-build)
+├── build.ps1                      The only build entry: build main / rtdev, -Push to the phone, sync merges main into rtdev
 ├── aide_ndk.sh                    On-device AIDE build entry
 ├── <8-random-letters>.sh          Build artifact (name differs every build)
 ├── hook_ioctl有缓兼容无敌.zip     Kernel drivers (pick by kernel version, 5.4~6.18)
@@ -120,7 +120,6 @@ IdentityV/
 │
 ├── jni/
 │   ├── Android.mk / Application.mk
-│   ├── tools/gen_build_vars.ps1   Build-randomization script (called by 1.bat)
 │   ├── include/                   Third-party & shared headers
 │   │   ├── Android_draw/          EmbeddedHookSo.h (embedded hook so), SoHookIntegration.h
 │   │   ├── Android_Graphics/      OpenGL / Vulkan wrappers

@@ -30,3 +30,9 @@ obj/
 # 留在本地仅作无反作弊目标用；详见 tools/re/SKILL.md 的调研记录。
 # 同时避免把 config.py 里的本机 adb 路径/偏移常量提交进仓库。
 tools/re/
+# 构建：build.ps1 的 worktree/状态目录；产物(随机名 .sh)不进仓库；给其它 AI 的本地接入说明(含本机路径，不分发)
+/.build/
+/*.sh
+!/aide_ndk.sh
+/jni.zip
+/AGENTS.md
