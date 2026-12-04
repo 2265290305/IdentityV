@@ -170,6 +170,10 @@ struct Snapshot {
     int      civ_n;
     uint64_t head_body[4];                 // 头像 0~3(0 = state_s_1，最右)上的本体，0 = 这个头像没人/已解绑
     bool     head_ok;                      // 这一轮 state_player_position 读到了
+    // 正在附身的小女孩本体(2026-12-04)：附身时她的模型隐藏并绑在队友根骨骼上，坐标/骨骼和队友重合，不画她的骨骼和框。
+    // 判据 unit.possess_unit 不是 None(GirlComponent 广播 add/del_possess_relation，所有客户端都写)
+    uint64_t possessing[4];
+    int      possessing_n;
 };
 
 // ---- 结构反推用的真值(2026-11-15，见 SceneLayout.h / draw_Gui.cpp layout_infer) ----
@@ -794,6 +798,21 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
         // 不在本体集合里 → 绘制侧方框/名字/距离/骨骼自然全不画。拍照后才收，按 body_mirror 画成白色。
         if (!(is_mirror && !g_photo_active.load())) { add_body(res, body, is_mirror, unit_in_photo, type != 2); bs_note(inst, body, type, BS_OK); }
         else bs_note(inst, body, type, BS_SKIP);
+        // 小女孩附身中：possess_unit 不是 None(只有小女孩类有这个属性，别的类查不到 = 没附身)。
+        // 依据 std_pyc：LStateCivilianGirlPossess._add/_del_possess_relation → GirlComponent.broadcast →
+        // handle_girl_event 在每个客户端写 girl.possess_unit = 目标 / None；VStateCivilianGirlPossess 期间她 set_visible(False)、
+        // player_bind_to_model(目标.model, 'root')、每帧 model.position = 0 → 场景坐标和骨骼跟队友重合
+        if (type == 2 && !is_mirror && res.possessing_n < 4) {
+            static int64_t g_i_possess = -1;
+            static uint64_t g_none_obj = 0;
+            g_i_possess = resolve_index(d, dk, g_i_possess, "possess_unit");
+            if (g_i_possess >= 0) {
+                uint64_t pv = getPtr64(value_slot(dk, g_i_possess));
+                bool is_none = !is_obj(pv) || pv == g_none_obj;
+                if (!is_none && !g_none_obj && PyRoot::type_name_is(getPtr64(pv + 8), "NoneType")) { g_none_obj = pv; is_none = true; }
+                if (!is_none) res.possessing[res.possessing_n++] = body;
+            }
+        }
         // 右上角头像对应：真身求生者记下 uid(机械玩偶也在 [2]，它的 uid 不在头像表里，自然对不上)
         if (type == 2 && !is_mirror && res.civ_n < 8) {
             g_i_body_uid = resolve_index(d, dk, g_i_body_uid, "uid");
@@ -1902,6 +1921,17 @@ static bool try_refresh()
     if (is_obj(ubt))
         for (int i = 0; i < UNIT_TYPE_COUNT; i++) collect_units(ubt, UNIT_TYPES[i], res);
     if (!g_in_lobby) bs_compare(res, um, ok_ubt, now_ms());
+    {                                                   // 小女孩附身开始/结束各打一行
+        static uint64_t last_pos[4] = {0, 0, 0, 0};
+        static int last_n = 0;
+        if (res.possessing_n != last_n || memcmp(last_pos, res.possessing, sizeof(uint64_t) * res.possessing_n) != 0) {
+            printf("[附身] 正在附身的小女孩 %d 个", res.possessing_n);
+            for (int j = 0; j < res.possessing_n; j++) printf(" 0x%llx", (unsigned long long)res.possessing[j]);
+            printf("\n"); fflush(stdout);
+            last_n = res.possessing_n;
+            memcpy(last_pos, res.possessing, sizeof(last_pos));
+        }
+    }
     if (res.civ_n > 0) {                                // 右上角头像 ↔ 求生者本体(见 Snapshot.head_body)
         int64_t hu[16], hi[16];
         const char *why = "";
@@ -2096,6 +2126,15 @@ static int head_index(uintptr_t obj)
     return -1;
 }
 static inline bool head_map_ok() { return g_available && g_buf[g_active].head_ok; }
+
+// 这个本体是不是正在附身的小女孩(见 Snapshot.possessing)：不画她的骨骼和框
+static bool is_possessing(uintptr_t obj)
+{
+    if (!g_available || obj == 0) return false;
+    const Snapshot &s = g_buf[g_active];
+    for (int k = 0; k < s.possessing_n; k++) if (s.possessing[k] == (uint64_t)obj) return true;
+    return false;
+}
 
 // 约瑟夫镜世界：我当前在不在镜世界
 static inline bool self_in_mirror() { return g_available && g_buf[g_active].in_mirror; }

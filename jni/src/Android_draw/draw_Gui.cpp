@@ -3061,6 +3061,13 @@ void Draw_Main(ImDrawList *Draw){
     //    ★ 列 = 游戏右上角头像序号(2026-12-04)：读 UIBattle.state_player_position(uid→头像序号，PySelf::head_index)，
     //    谁在第几个头像由游戏定，不再按读取顺序占槽(原来叠加层中途启动/局中清过一次时，剩下的人会从第一列挤过去)。
     //    读不到头像表就不画(不退回猜顺序)。死亡/逃离从本体集合消失后那一列空着。
+    // 右上角第 k 个求生者头像(0 = state_s_1，最右)中心的屏幕 x。推导见下面 C 里的注释(HEAD_LX/HEAD_DX)
+    auto head_col_x = [&](int k) -> float {
+        static const float HEAD_LX[4] = {-69.296f, -179.506f, -284.368f, -395.064f};
+        static const float HEAD_DX = -89.0f;
+        const float kui = fminf(px * 2.f / 1334.f, py * 2.f / 750.f);
+        return px * 2.f + (HEAD_LX[k & 3] + HEAD_DX) * kui;
+    };
     static uint64_t fic_obj[4] = {0, 0, 0, 0};
     static char     fic_txt[4][128] = {};
     static ImColor  fic_col[4];
@@ -3114,9 +3121,6 @@ void Draw_Main(ImDrawList *Draw){
         // 槽 k ↔ 头像 k(= state_player_position 的序号，0 = state_s_1)。文字以头像中心居中；Y/大小仍手调，X/间距不再用
         // HEAD_DX：头像中心相对 ProjectNode 原点的水平偏移(设计单位)。头像内部 csb 没解，按 11-24 截图实测：
         // 四列都比原点算出来的偏右 151~153 像素(k=1.706)→ −89 设计单位，间距/高度都对得上
-        static const float HEAD_LX[4] = {-69.296f, -179.506f, -284.368f, -395.064f};
-        static const float HEAD_DX = -89.0f;
-        const float kui = fminf(px * 2.f / 1334.f, py * 2.f / 750.f);
         float sz = fi_civ_size, y = fi_civ_y;
         for (int k = fic_n - 1; k >= 0; k--){
             fic_colx[k] = -1.f;
@@ -3124,7 +3128,7 @@ void Draw_Main(ImDrawList *Draw){
             if (mono_ms() - fic_seen_ms[k] > FIC_GONE_MS) continue;     // 离场了：这一列空着(槽位保留，别人不挪)
             if (!fic_dead[k]) { PySelf::Progress dpg; if (PySelf::progress(fic_obj[k], dpg) && dpg.hook_done) fic_dead[k] = true; }
             if (fic_dead[k]) continue;
-            const float cx = px * 2.f + (HEAD_LX[k] + HEAD_DX) * kui;
+            const float cx = head_col_x(k);
             if (fi_civ_on) fi_text(Draw, cx - fi_calc(sz, fic_txt[k]).x / 2.f, y, sz, fic_col[k], fic_txt[k]);
             fic_colx[k] = cx;
         }
@@ -3179,8 +3183,21 @@ void Draw_Main(ImDrawList *Draw){
                 PySelf::Progress pg;
                 if (PySelf::progress(fic_obj[k], pg)) draw_prog(fic_colx[k], y0, "", pg, true);
             }
+        } else if (!hunter && PySelf::butcher_count() < 2) {
+            // 求生者视角(2026-12-04)：也按右上角头像列画(列号 = 游戏头像序号 PySelf::head_index)，不写名字，
+            // 从 fi_civ_y 那一行开始(求生者视角没有天赋行)。头像表读不到就不画(不退回行模式猜位置)
+            uint64_t bs[32];
+            int bn = PySelf::copy_bodies(bs, 32);
+            for (int u = 0; u < bn; u++){
+                if (PySelf::is_hunter_side(bs[u]) || PySelf::body_is_mirror(bs[u])) continue;
+                const int k = PySelf::head_index(bs[u]);
+                if (k < 0) continue;
+                PySelf::Progress pg;
+                if (!PySelf::progress(bs[u], pg) || !pg.hook_on) continue;
+                draw_prog(head_col_x(k), fi_civ_y, "", pg, true);
+            }
         } else {
-            // 行模式：从固定信息 C 的位置往右排，每人前面写名字
+            // 行模式(联合狩猎 8 个求生者，头像布局不同)：从固定信息 C 的位置往右排，每人前面写名字
             uint64_t bs[32];
             int bn = PySelf::copy_bodies(bs, 32);
             float x = fi_civ_x, y = fi_civ_y;
@@ -3553,6 +3570,7 @@ void Draw_Main(ImDrawList *Draw){
             NativeBones::Skeleton sk;
             if (!NativeBones::read_unit(Ms[u], is_self, sk) || !sk.valid) continue;
             if (is_self) continue;                                // 自身只用于 swap 校准,不画(若辰 ignoreSelfBones)
+            if (PySelf::is_possessing(Ms[u])) continue;           // 小女孩附身中：骨骼绑在队友身上，跟队友重合，不画
             // 跟方框同一套过滤：坐标在原点(X 或 Y 为 0)/在地下(高度 <= -300)的不画 —— 梦之女巫还没放出去的信徒
             // 停在原点(0, 9.7, 0)，方框早就挡了、骨骼原来没挡(2026-11-19 用户报)；离自己 <1m 的不画(多是自己身上的残留模型)
             uint64_t coor = SceneLayout::coor(Ms[u]);
@@ -3616,7 +3634,7 @@ void Draw_Main(ImDrawList *Draw){
     // 抽成 lambda(2026-11-04)：自身那行在循环开头就 continue 掉了，我是求生者时自己的镜像原来画不出来。
     // 现在常规求生者和自身各调一次。会改写 D(反射后的坐标)，调完这一行就不能再用 D
     auto draw_mirror_image = [&](int i) {
-            if (PySelf::is_body(data[i].obj) && data[i].camp==2){
+            if (PySelf::is_body(data[i].obj) && data[i].camp==2 && !PySelf::is_possessing(data[i].obj)){
                 std::string ss;
                 // 镜线在 Draw_Main 开头算好(放下的镜子 / 准备阶段预览镜子二选一)，这里只做一次关于直线的对称
                 float orig_x = D.X, orig_y = D.Y;
@@ -3815,6 +3833,8 @@ void Draw_Main(ImDrawList *Draw){
 		// 本体是监管时，被自己扛在气球上的求生者会糊在自己身上(模型挂在气球挂点)，游戏自己也会显示，
 		// 这里不重复画。判据 b_catch(= 监管 carry_uid 指向的人)在 PySelf 里收集，只在监管视角过滤。
 		if (has_auth_self && self_camp == 1 && data[i].camp == 2 && PySelf::is_carried(data[i].obj)) continue;
+		// 小女孩附身中：模型隐藏并绑在队友根骨骼上，画出来是叠在队友身上的一个框，不画(用户 12-04)
+		if (data[i].camp == 2 && PySelf::is_possessing(data[i].obj)) continue;
 		// 这里原本还读一次 +0x70(jxpd) 并算 cam_dist / niexi_dist，三者都没有任何地方使用，已删。
 		// jxpd 那次是每实体每帧一次驱动读，删掉直接省 CPU；另两个只是浮点运算。
 		camera = matrix[3] * D.X + matrix[7] * D.Z + matrix[11] * D.Y + matrix[15];
