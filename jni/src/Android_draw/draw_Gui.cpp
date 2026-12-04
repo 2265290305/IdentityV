@@ -3058,8 +3058,9 @@ void Draw_Main(ImDrawList *Draw){
     }
 
     // C. 求生者天赋(右上横排)。联合狩猎(场上 2 个监管)不画(用户 2026-10-25：8 个求生者排不下，不重要)。按绝处逢生三态着色(没带=白/带了没用=绿/已用=灰)。
-    //    ★ 带锁存：求生者死亡/逃离后从 data[] 消失，若直接不画会让横排左移、对齐乱。
-    //    所以按 obj 固定槽位，读到就更新，消失的槽位保留上次文本 —— 一局内槽位数只增不减。
+    //    ★ 列 = 游戏右上角头像序号(2026-12-04)：读 UIBattle.state_player_position(uid→头像序号，PySelf::head_index)，
+    //    谁在第几个头像由游戏定，不再按读取顺序占槽(原来叠加层中途启动/局中清过一次时，剩下的人会从第一列挤过去)。
+    //    读不到头像表就不画(不退回猜顺序)。死亡/逃离从本体集合消失后那一列空着。
     static uint64_t fic_obj[4] = {0, 0, 0, 0};
     static char     fic_txt[4][128] = {};
     static ImColor  fic_col[4];
@@ -3101,15 +3102,16 @@ void Draw_Main(ImDrawList *Draw){
                 case PyGenius::DESPERATE_USED:      c = ImColor(140,140,140,255); break;
                 default:                            c = ImColor(255,255,255,255); break;
             }
-            int slot = -1;                                  // 找已有槽(按 obj)，没有就开新槽
-            for (int k = 0; k < fic_n; k++) if (fic_obj[k] == data[i].obj) { slot = k; break; }
-            if (slot < 0 && fic_n < 4) { slot = fic_n++; fic_obj[slot] = data[i].obj; }
-            if (slot >= 0) { snprintf(fic_txt[slot], sizeof(fic_txt[slot]), "%s", gl); fic_col[slot] = c; fic_seen_ms[slot] = mono_ms(); }
+            const int slot = PySelf::head_index(data[i].obj);  // 游戏头像序号 0~3，-1 = 头像表里没有/没读到
+            if (slot < 0) continue;
+            if (fic_obj[slot] != data[i].obj) { fic_obj[slot] = data[i].obj; fic_dead[slot] = false; }
+            snprintf(fic_txt[slot], sizeof(fic_txt[slot]), "%s", gl); fic_col[slot] = c; fic_seen_ms[slot] = mono_ms();
         }
+        fic_n = 4;
         // 列 = 游戏右上角求生者头像的位置(2026-11-24 离线解 battle csb)：p_state 面板按百分比贴在 UI 根节点右上角，
         // 头像 state_s_1..4 在它里面的本地坐标 x = -69.3/-179.5/-284.4/-395.1(求生1 最右)。设计分辨率 1334×750 等比铺满
         // (宽屏定高、窄屏定宽) → 缩放 k = min(屏宽/1334, 屏高/750)，根节点右边 = 屏幕右边(这台机全面屏适配=0，见疯眼日志)。
-        // 槽 k ↔ 头像 k(原来"反向画、求生1 对齐求生1"的约定)。文字以头像中心居中；Y/大小仍手调，X/间距不再用
+        // 槽 k ↔ 头像 k(= state_player_position 的序号，0 = state_s_1)。文字以头像中心居中；Y/大小仍手调，X/间距不再用
         // HEAD_DX：头像中心相对 ProjectNode 原点的水平偏移(设计单位)。头像内部 csb 没解，按 11-24 截图实测：
         // 四列都比原点算出来的偏右 151~153 像素(k=1.706)→ −89 设计单位，间距/高度都对得上
         static const float HEAD_LX[4] = {-69.296f, -179.506f, -284.368f, -395.064f};

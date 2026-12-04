@@ -600,4 +600,46 @@ inline bool read_inter_button(InterButton &out, const char *&why)
     return true;
 }
 
+// 右上角求生者头像的绑定：ui_dict['UIBattle'].state_player_position = {uid: 头像序号(0 起，0 = state_s_1 最右)}。
+// 依据(std_pyc ui/UIBattlePart/UIBattleState，混入 UIBattle)：_init_state_node_binding 把求生者按 uid 升序依次
+// bind_state_ui_with_unit，写 state_player_position[uid] = idx；unbind_state_ui_with_unit 会 pop 掉。
+// 约瑟夫局镜像头像的序号 ≥ PHOTO_WORLD_CIVILIAN_STATE_UI_INDEX_OFFSET，调用方只取 0~3。返回读到的条数，-1 = 失败(why 写原因)。
+// 线程：PySelf 线程独占调用(thread_local 缓存)
+inline int read_state_positions(int64_t *uids, int64_t *idxs, int cap, const char *&why)
+{
+    static thread_local int64_t h_uimgr = -1, h_uidict = -1, h_battle = -1, h_map = -1;
+    uint64_t md = game_kernel_dict(why);
+    if (!md) return -1;
+    int64_t iu = find_key(md, "g_ui_mgr", h_uimgr);
+    if (iu < 0) { why = T("没有 g_ui_mgr", "no g_ui_mgr"); return -1; }
+    h_uimgr = iu;
+    uint64_t ud = get_inst_dict(get_attr(md, iu));
+    if (!ud) { why = T("g_ui_mgr 实例 dict 无效", "g_ui_mgr instance dict invalid"); return -1; }
+    int64_t id = find_key(ud, "ui_dict", h_uidict);
+    if (id < 0) { why = T("没有 ui_dict", "no ui_dict"); return -1; }
+    h_uidict = id;
+    uint64_t uidict = get_attr(ud, id);
+    int64_t ib = find_key(uidict, "UIBattle", h_battle);
+    if (ib < 0) { why = T("没有 UIBattle(不在经典局局内)", "no UIBattle (not in classic match)"); return -1; }
+    h_battle = ib;
+    uint64_t bd = get_inst_dict(get_attr(uidict, ib));
+    if (!bd) { why = T("UIBattle 实例 dict 无效", "UIBattle instance dict invalid"); return -1; }
+    int64_t im = find_key(bd, "state_player_position", h_map);
+    if (im < 0) { why = T("UIBattle 上没有 state_player_position", "no state_player_position on UIBattle"); return -1; }
+    h_map = im;
+    uint64_t mp = get_attr(bd, im);
+    Dict k;
+    if (!read_dict(mp, k)) { why = T("state_player_position 不是 dict", "state_player_position is not a dict"); return -1; }
+    int n = 0;
+    for (int64_t i = 0; i < k.n_entries && i < 64 && n < cap; i++) {
+        uint64_t kp = getPtr64(key_slot(k, i));
+        if (!kp) continue;                                   // 被 pop 掉的条目(键为 NULL)
+        int64_t uid = 0, idx = 0;
+        if (!read_int(kp, uid) || !read_int(getPtr64(value_slot(k, i)), idx)) continue;
+        uids[n] = uid; idxs[n] = idx; n++;
+    }
+    why = "";
+    return n;
+}
+
 } // namespace PyCore

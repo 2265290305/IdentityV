@@ -163,6 +163,13 @@ struct Snapshot {
     uint64_t self_butcher;
     int64_t  yidhra_ops[MAX_HUNTERS];      // 梦之女巫当前操控的单位 uid(_current_yidhra_puppet_uid)
     int      yidhra_op_count;
+    // 右上角头像(2026-12-04)：[2] 里真身求生者的 uid ↔ 本体，配 UIBattle.state_player_position 得到 head_body[头像序号]。
+    // 固定信息 C 按它定列：跟游戏头像一一对应，不再按读取顺序占槽
+    int64_t  civ_uid[8];
+    uint64_t civ_body[8];
+    int      civ_n;
+    uint64_t head_body[4];                 // 头像 0~3(0 = state_s_1，最右)上的本体，0 = 这个头像没人/已解绑
+    bool     head_ok;                      // 这一轮 state_player_position 读到了
 };
 
 // ---- 结构反推用的真值(2026-11-15，见 SceneLayout.h / draw_Gui.cpp layout_infer) ----
@@ -787,6 +794,14 @@ static void collect_units(uint64_t ubt, int type, Snapshot &res)
         // 不在本体集合里 → 绘制侧方框/名字/距离/骨骼自然全不画。拍照后才收，按 body_mirror 画成白色。
         if (!(is_mirror && !g_photo_active.load())) { add_body(res, body, is_mirror, unit_in_photo, type != 2); bs_note(inst, body, type, BS_OK); }
         else bs_note(inst, body, type, BS_SKIP);
+        // 右上角头像对应：真身求生者记下 uid(机械玩偶也在 [2]，它的 uid 不在头像表里，自然对不上)
+        if (type == 2 && !is_mirror && res.civ_n < 8) {
+            g_i_body_uid = resolve_index(d, dk, g_i_body_uid, "uid");
+            int64_t uid = 0;
+            if (g_i_body_uid >= 0 && read_int(getPtr64(value_slot(dk, g_i_body_uid)), uid) && uid > 0) {
+                res.civ_uid[res.civ_n] = uid; res.civ_body[res.civ_n] = body; res.civ_n++;
+            }
+        }
         if (!is_mirror && g_truth_want.load(std::memory_order_relaxed)) truth_add(d, dk, body, model_obj, another_obj);
         // 监管本体(预知监管)只认真身约瑟夫，镜像监管(若有)不当本体
         if (type == 1 && !is_mirror && !(slot ? slot->is_puppet : class_name_has_puppet(cls))) {
@@ -1887,6 +1902,30 @@ static bool try_refresh()
     if (is_obj(ubt))
         for (int i = 0; i < UNIT_TYPE_COUNT; i++) collect_units(ubt, UNIT_TYPES[i], res);
     if (!g_in_lobby) bs_compare(res, um, ok_ubt, now_ms());
+    if (res.civ_n > 0) {                                // 右上角头像 ↔ 求生者本体(见 Snapshot.head_body)
+        int64_t hu[16], hi[16];
+        const char *why = "";
+        int hn = PyCore::read_state_positions(hu, hi, 16, why);
+        res.head_ok = hn >= 0;
+        for (int j = 0; j < hn; j++) {
+            if (hi[j] < 0 || hi[j] > 3) continue;           // 约瑟夫局镜像头像等(序号 ≥ 4)不管
+            for (int c = 0; c < res.civ_n; c++) if (res.civ_uid[c] == hu[j]) { res.head_body[hi[j]] = res.civ_body[c]; break; }
+        }
+        static char last_why[96] = "";
+        static uint64_t last_head[4] = {0, 0, 0, 0};
+        if (strcmp(why, last_why) != 0 || memcmp(last_head, res.head_body, sizeof(last_head)) != 0) {   // 变化才打
+            snprintf(last_why, sizeof(last_why), "%s", why);
+            memcpy(last_head, res.head_body, sizeof(last_head));
+            if (hn < 0) printf("[头像] 读不到 state_player_position：%s\n", why);
+            else {
+                printf("[头像] 表 %d 条:", hn);
+                for (int j = 0; j < hn; j++) printf(" uid%lld→%lld", (long long)hu[j], (long long)hi[j]);
+                printf(" | 头像1~4 本体 0x%llx 0x%llx 0x%llx 0x%llx\n", (unsigned long long)res.head_body[0], (unsigned long long)res.head_body[1],
+                       (unsigned long long)res.head_body[2], (unsigned long long)res.head_body[3]);
+            }
+            fflush(stdout);
+        }
+    }
     if (g_prog_round.load() && (ok_ubt || g_in_lobby)) {    // 局外发布空表；units_by_type 读不到这轮不发布(沿用上一轮)
         if (g_in_lobby) { g_prog_work_n = 0; g_hook_trk_n = 0; g_hook_last_n = 0; }
         prog_publish(now_ms());
@@ -2046,6 +2085,17 @@ static bool is_body(uintptr_t obj)
     for (int i = 0; i < s.body_count; i++) if (s.body[i] == (uint64_t)obj) return true;
     return false;
 }
+
+// 右上角头像：这个本体是第几个头像(0~3，0 = 最右的 state_s_1)；-1 = 不在头像表里/表没读到。
+// head_map_ok() = 这一轮读到了 state_player_position
+static int head_index(uintptr_t obj)
+{
+    if (!g_available || obj == 0) return -1;
+    const Snapshot &s = g_buf[g_active];
+    for (int k = 0; k < 4; k++) if (s.head_body[k] == (uint64_t)obj) return k;
+    return -1;
+}
+static inline bool head_map_ok() { return g_available && g_buf[g_active].head_ok; }
 
 // 约瑟夫镜世界：我当前在不在镜世界
 static inline bool self_in_mirror() { return g_available && g_buf[g_active].in_mirror; }
