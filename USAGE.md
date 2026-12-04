@@ -89,7 +89,7 @@ Every feature is gated by **mode / faction / character** and only runs where it 
 
 | Purpose | Path |
 |---------|------|
-| Config file (hand-editable, one `key=value` per line) | `/data/IdentityV_config.txt` |
+| Config file (hand-editable, one `key=value` per line) | `/data/1/IdentityV_config.txt` (directory and file are created if missing) |
 | Run logs (current run = `latest.log`, last 30 kept) | `/data/local/tmp/idv_logs/` |
 | Screenshot output | `/storage/emulated/0/Pictures/Screenshots/` |
 
@@ -161,7 +161,7 @@ IdentityV/
 /data/
 ├── <8-random-letters>.sh   Compiled executable, perms 777
 ├── <driver>.sh             Driver picked from hook_ioctl有缓兼容无敌.zip, perms 777
-└── IdentityV_config.txt    Config file, auto-created at runtime
+└── 1/IdentityV_config.txt  Config file, auto-created at runtime
 
 /data/local/tmp/idv_logs/     Run logs (latest.log = current run)
 /storage/emulated/0/Pictures/Screenshots/   Overlay screenshots

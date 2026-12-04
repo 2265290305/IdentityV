@@ -221,14 +221,18 @@ static bool  fi_knight_on = true;                                        // 骑�
 static float fi_knight_x  = 0.0f,    fi_knight_y = 851.0f, fi_knight_size = 43.0f;   // 用户 2026-11-15 摆好的位置
 static float fi_knight_gap = 30.0f;                                      // 两段预测之间的间距(像素)
 
-// ===== 配置保存/读取：/data/IdentityV_config.txt，一行一个 key=value(# 开头是注释，可手改) =====
+// ===== 配置保存/读取：/data/1/IdentityV_config.txt，一行一个 key=value(# 开头是注释，可手改) =====
 // 读取时未知键忽略、缺的键保持当前值，所以加了新选项旧文件照样能读。
 // 窗口位置/大小：每帧记下当前值用于保存；读取后下一帧用 SetNextWindowPos/Size 套上。
-// 启动后第一帧自动读一次(文件不存在就用默认值，不报错)；读之前先把各项的默认值拍一份快照，
+// 启动后第一帧自动读一次(文件不存在就用默认值新建一份，目录不存在先建目录)；读之前先把各项的默认值拍一份快照，
 // 「恢复默认配置」从快照还原(只改内存，要写回文件再点保存)。
+// 不放 /data/local/tmp：这台机上它被挂成 tmpfs(内存)，重启就丢(2026-12-04 用户定 /data/1)
 #include <cerrno>
 #include <cstring>
-static const char *CONFIG_PATH = "/data/IdentityV_config.txt";
+#include <sys/stat.h>
+static const char *CONFIG_DIR  = "/data/1";
+static const char *CONFIG_PATH = "/data/1/IdentityV_config.txt";
+static void config_ensure_dir() { mkdir(CONFIG_DIR, 0755); }   // 已存在时返回 EEXIST，不管
 static float cfg_main_x = -1.f, cfg_main_y = -1.f;                          // 主菜单位置
 static float cfg_tree_x = -1.f, cfg_tree_y = -1.f, cfg_tree_w = -1.f, cfg_tree_h = -1.f;   // 天赋树窗口
 static bool  cfg_apply_main = false, cfg_apply_tree = false;               // 读取后待套用
@@ -321,6 +325,7 @@ static void cfg_mark_saved();   // 定义在下面(要用 CFG_COUNT)
 
 static void config_save()
 {
+    config_ensure_dir();
     FILE *f = fopen(CONFIG_PATH, "w");
     char m[160];
     if (!f) { snprintf(m, sizeof(m), T("保存失败: %s", "Save failed: %s"), strerror(errno)); cfg_set_msg(m); return; }
@@ -404,7 +409,15 @@ static void config_load(bool startup = false)
     FILE *f = fopen(CONFIG_PATH, "r");
     char m[160];
     if (!f) {
-        if (startup && errno == ENOENT) return;   // 首次运行还没有配置文件，静默用默认值
+        if (startup && errno == ENOENT) {         // 首次运行还没有配置文件：用默认值新建一份
+            config_save();
+            struct stat st;
+            if (stat(CONFIG_PATH, &st) != 0) return;   // 新建失败：保存失败的原因已由 config_save 写进提示
+            snprintf(m, sizeof(m), T("没有配置文件，已用默认值新建 → %s", "No config file, created defaults -> %s"), CONFIG_PATH);
+            cfg_set_msg(m);
+            printf("[配置] %s\n", m); fflush(stdout);
+            return;
+        }
         snprintf(m, sizeof(m), T("读取失败: %s", "Load failed: %s"), strerror(errno)); cfg_set_msg(m); return;
     }
     char line[256];
