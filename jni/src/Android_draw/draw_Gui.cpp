@@ -2044,6 +2044,11 @@ static void corner_box(ImVec2 a, ImVec2 b, ImU32 col, float /*rounding*/ = 0.f, 
     for (auto &p : c) dl->AddPolyline(p, 3, col, 0, thick);
 }
 
+// 人物(骨骼/方框)离镜头的最小深度：投影深度 w 小于 0.5 米的点不用(2026-12-04 用户定)。
+// 第三人称镜头在角色身后，人站到镜头旁边时 w 只比 0 大一点，除出来的屏幕坐标极大 → 满屏巨框，且在 w=0 两侧来回跨时乱闪。
+// 原来只判 w > 0.01(不到 1 毫米)。只用于人物，道具/密码机/板子等不变
+static inline float person_near_w() { return 0.5f * dist_scale; }
+
 // 骨骼包围盒(屏幕坐标)：骨骼轮每帧按单位(M = 场景对象)累计，方框绘制时取用。一帧最多 32 个单位
 static uint64_t g_bone_box_m[32];
 static float    g_bone_box[32][4];      // x1, y1, x2, y2
@@ -2100,7 +2105,7 @@ static bool skeleton_screen_box(const NativeBones::Skeleton &sk, bool reflect, f
         float ox = sk.x[t], oy = sk.y[t], oz = sk.z[t];
         if (reflect) calculate_line_reflection(mirror_line_x1, mirror_line_y1, mirror_line_x2, mirror_line_y2, sk.x[t], sk.z[t], &ox, &oz);
         float cam = matrix[3]*ox + matrix[7]*oy + matrix[11]*oz + matrix[15];
-        if (cam <= 0.01f) continue;
+        if (cam < person_near_w()) continue;              // 离镜头不到 0.5 米
         bp[t] = ImVec2(px + (matrix[0]*ox + matrix[4]*oy + matrix[8]*oz + matrix[12]) / cam * px,
                        py - (matrix[1]*ox + matrix[5]*oy + matrix[9]*oz + matrix[13]) / cam * py);
         bok[t] = true; n++;
@@ -3566,7 +3571,7 @@ void Draw_Main(ImDrawList *Draw){
                 if (!sk.ok[t]) continue;
                 float ox = sk.x[t], oy = sk.y[t], oz = sk.z[t];
                 float cam = matrix[3]*ox + matrix[7]*oy + matrix[11]*oz + matrix[15];
-                if (cam <= 0.01f) continue;                       // 相机背后
+                if (cam < person_near_w()) continue;              // 相机背后 / 离镜头不到 0.5 米
                 float sx = px + (matrix[0]*ox + matrix[4]*oy + matrix[8]*oz + matrix[12]) / cam * px;
                 float sy = py - (matrix[1]*ox + matrix[5]*oy + matrix[9]*oz + matrix[13]) / cam * py;
                 bp[t] = ImVec2(sx, sy); bok[t] = true;
@@ -3628,7 +3633,7 @@ void Draw_Main(ImDrawList *Draw){
         		X2 = X1 + W;		// X2
         		Y2 = Y1 + H;		// Y2
         
-                if (W>0){
+                if (W>0 && camera >= person_near_w()){   // 镜像落点离镜头不到 0.5 米不画
                     // swap_yz 只在主骨骼轮读自身时校准；若"显示骨骼"关着主轮没跑，这里先拿自身补一次。
                     if (NativeBones::g_swap_yz.load() < 0) {
                         uint64_t self_cal = 0;
@@ -3686,7 +3691,7 @@ void Draw_Main(ImDrawList *Draw){
                                                       msk.x[t], msk.z[t], &ox, &oz);
                             float oy = msk.y[t];                    // 高度不反射
                             float cam = matrix[3]*ox + matrix[7]*oy + matrix[11]*oz + matrix[15];
-                            if (cam <= 0.01f) continue;
+                            if (cam < person_near_w()) continue;    // 离镜头不到 0.5 米
                             float sx = px + (matrix[0]*ox + matrix[4]*oy + matrix[8]*oz + matrix[12]) / cam * px;
                             float sy = py - (matrix[1]*ox + matrix[5]*oy + matrix[9]*oz + matrix[13]) / cam * py;
                             bp[t] = ImVec2(sx, sy); bok[t] = true;
@@ -3930,11 +3935,18 @@ void Draw_Main(ImDrawList *Draw){
                 // 角色原点都在脚底，三维距离即可(道具那边是挂点偏高，才只能算水平距离)。
                 // 没有自身锚点时 Z 不可信，不做这层过滤。
                 bool too_close = (self_obj != 0) && dist < 1.0f;
+                // 离镜头不到 0.5 米：写死高度框会被放大成满屏巨框(见 person_near_w)。有骨骼包围盒时用骨骼的(骨骼点已按同一标准过滤)，
+                // 没有时这一帧不画方框和附带数据。只管人物(camp 1/2)，下面其它分支不受影响
+                bool cam_close = false;
+                if ((data[i].camp == 1 || data[i].camp == 2) && camera < person_near_w()) {
+                    float bx1, by1, bx2, by2;
+                    cam_close = !bone_box_get(data[i].obj, bx1, by1, bx2, by2);
+                }
 
                 // 监管眩晕秒数：紧贴名字上方，跟名字同字号，跟着方框走(贴身 1 米内也照画)
                 {
                     float sec = 0.f;
-                    if (PyStun::remain(data[i].obj, sec)) {
+                    if (!cam_close && PyStun::remain(data[i].obj, sec)) {
                         float bx1 = X1, by1 = Y1, bx2 = X1 + W, by2 = Y2;
                         bone_box_get(data[i].obj, bx1, by1, bx2, by2);
                         const float fs = ImGui::GetFontSize() * 0.9f;
@@ -3945,7 +3957,7 @@ void Draw_Main(ImDrawList *Draw){
                     }
                 }
 
-                if (!too_close && (data[i].camp==1||data[i].camp==2)){
+                if (!too_close && !cam_close && (data[i].camp==1||data[i].camp==2)){
                     if (g_diag_box_n < 64) g_diag_box[g_diag_box_n++] = data[i].obj;   // 【临时诊断】
                     // 本帧画了骨骼就用骨骼包围盒当方框(名字/距离/天赋/射线都跟着它走)，没骨骼才用上面写死高度那套
                     {
@@ -4132,7 +4144,7 @@ void Draw_Main(ImDrawList *Draw){
         float qx = mi_c[0], qh = mi_c[1], qy = mi_c[2];
         float cam = matrix[3]*qx + matrix[7]*qh + matrix[11]*qy + matrix[15];
         float d = sqrt(pow(qx - Z.X, 2) + pow(qy - Z.Y, 2) + pow(qh - Z.Z, 2)) / dist_scale;
-        if (cam > 0.01f && d < 300) {
+        if (cam >= person_near_w() && d < 300) {            // 离镜头不到 0.5 米不画
             float cx = px + (matrix[0]*qx + matrix[4]*qh + matrix[8]*qy + matrix[12]) / cam * px;
             float cy = py - (matrix[1]*qx + matrix[5]*(qh + 8.5f) + matrix[9]*qy + matrix[13]) / cam * py;
             float cw = py - (matrix[1]*qx + matrix[5]*(qh + 28.5f) + matrix[9]*qy + matrix[13]) / cam * py;
