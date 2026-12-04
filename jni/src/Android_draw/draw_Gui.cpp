@@ -3046,7 +3046,7 @@ void Draw_Main(ImDrawList *Draw){
     static char     fic_txt[4][128] = {};
     static ImColor  fic_col[4];
     static int      fic_n = 0;
-    static bool     fic_prev_on = false;
+    static bool     fic_need_reset = true;   // 确实读到大厅/准备后置位，下一次进局内清锁存
     static float    fic_colx[4] = {-1.f, -1.f, -1.f, -1.f};   // 本帧各槽天赋文字的 x(固定信息 D 进度按列对齐用)
     // 各槽最后一次读到的时刻。离场(淘汰/逃脱 → 不在本体集合)超过 FIC_GONE_MS 就不画这一列(用户 11-24)；
     // 列位置按头像固定，空出来不影响别人。等 2 秒是防本体集合偶尔少一轮时文字闪
@@ -3055,9 +3055,14 @@ void Draw_Main(ImDrawList *Draw){
     static const int64_t FIC_GONE_MS = 2000;
     bool            fic_drawn = false;
     {
-        bool on_now = (PySelf::camp() == 1) && PyScene::in_battle();   // 进入局内第一帧清锁存(跨局不串台)
-        if (on_now && !fic_prev_on) { fic_n = 0; for (int k = 0; k < 4; k++) { fic_obj[k] = 0; fic_txt[k][0] = 0; fic_seen_ms[k] = 0; fic_dead[k] = false; } }
-        fic_prev_on = on_now;
+        // 跨局清锁存：只在阶段确实读到大厅/准备之后、下一次进局内时清。
+        // 不能按"camp()==1 && in_battle() 从假变真"清 —— 局中 PySelf/PyRoot 读失败一轮(有人被淘汰、单位表变动时常见)
+        // 两者就会短暂为假，恢复后被当成新局清空、剩下的人按读取顺序重新占槽，整排错位(用户 12-04 报)
+        if (PyScene::in_lobby() || PyScene::in_prepare()) fic_need_reset = true;
+        if (fic_need_reset && PySelf::camp() == 1 && PyScene::in_battle()) {
+            fic_need_reset = false;
+            fic_n = 0; for (int k = 0; k < 4; k++) { fic_obj[k] = 0; fic_txt[k][0] = 0; fic_seen_ms[k] = 0; fic_dead[k] = false; }
+        }
     }
     // 槽位/列位置不管开关都算(固定信息 D 的进度按这些列对齐，关了天赋显示也要对得齐)，只有画字看 fi_civ_on
     if (PyScene::in_battle() && PySelf::camp() == 1 && PySelf::butcher_count() < 2){   // 我是监管才看求生者天赋
